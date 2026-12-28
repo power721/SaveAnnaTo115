@@ -15,29 +15,62 @@ def page(tasks, count=None, page_count=None, quota=100):
             "page_count": page_count if page_count is not None else 1, "quota": quota, "total": 2000}
 
 
-def test_sync_115_keeps_only_focus_and_stops_early(conn, no_sleep):
-    focus = hashes(5)
+OTHER = [make_task(h) for h in hashes(6, prefix="f")]  # 不在种子库里的个人任务
+
+
+def test_sync_115_by_status_fetches_active_failed_fully_and_stops_early_on_finished(conn, no_sleep):
+    """默认按状态拉：下载中 / 失败列表拉完，成功列表遇到没有 SaveAnna 任务的页即停。"""
+    focus = hashes(6)
     db.replace_torrents(conn, [make_torrent(h) for h in focus], 1)
-    sa1 = [make_task(h, display="failed") for h in focus[:3]]
-    other = [make_task(h) for h in hashes(4, prefix="f")]
-    client = Fake115({1: page(sa1, count=1000, page_count=2), 2: page(other, count=1000, page_count=2)})
+    client = Fake115({
+        (12, 1): page([make_task(focus[0], display="downloading"), make_task(focus[1], display="waiting"), OTHER[0]], count=3, page_count=1),
+        (9, 1): page([make_task(focus[2], display="failed"), OTHER[1]], count=3, page_count=2),
+        (9, 2): page([make_task(focus[3], display="failed"), OTHER[2]], count=3, page_count=2),
+        (11, 1): page([make_task(focus[4], display="finished")] + OTHER[3:], count=1000, page_count=3),
+        (11, 2): page(OTHER, count=1000, page_count=3),
+    })
     r = services.sync_115(conn, client, 500, 3, auto=False)
-    assert r["tasks_kept"] == 3 and r["stopped_by"] == "early" and r["pages_fetched"] == 2
-    assert r["quota"] == 100 and r["hint"] == ""
-    assert db.tasks_count(conn) == 3
-    assert [c[1] for c in client.calls if c[0] == "list_tasks"] == [1, 2]
-    assert db.meta_get_json(conn, "115_meta")["quota"] == 100
+    assert [(c[1], c[3]) for c in client.calls if c[0] == "list_tasks"] == [(1, 12), (1, 9), (2, 9), (1, 11), (2, 11)]
+    assert r["mode"] == "incremental" and r["pages_fetched"] == 5 and r["stopped_by"] == "early"
+    assert r["tasks_kept"] == 5 and r["tasks_changed"] == 5 and r["counts"] == {"active": 3, "failed": 3, "finished": 1000}
+    assert r["quota"] == 100 and r["pending_missing"] == 0 and db.tasks_count(conn) == 5
 
 
-def test_sync_115_cap_reports_hint_and_keeps_stale(conn, no_sleep):
-    focus = hashes(3)
+def test_sync_115_by_status_refreshes_active_and_counts_changes(conn, no_sleep):
+    """再同步一次：状态没变则 changed=0；进行中的任务无论藏在成功列表多深都要找到。"""
+    focus = hashes(4)
     db.replace_torrents(conn, [make_torrent(h) for h in focus], 1)
-    db.upsert_tasks(conn, [make_task(focus[2], display="failed")], 0)  # 旧任务，本次不会被拉到
-    client = Fake115({1: page([make_task(h, display="finished") for h in focus[:2]], count=1000, page_count=50)})
-    r = services.sync_115(conn, client, 500, 1, auto=False)
-    assert r["stopped_by"] == "cap" and "上限 1 页" in r["hint"]
-    assert db.tasks_count(conn) == 3  # 覆盖不完整，不删除旧任务
-    assert r["pages_fetched"] == 1
+    db.upsert_tasks(conn, [make_task(focus[0], display="downloading"), make_task(focus[1], display="failed"),
+                           make_task(focus[2], display="finished"), make_task(focus[3], display="downloading")], 1)
+    client = Fake115({
+        (12, 1): page([], count=0, page_count=0),                       # 0 和 3 都离开了下载中
+        (9, 1): page([make_task(focus[1], display="failed"), make_task(focus[3], display="failed")], count=2, page_count=1),
+        (11, 1): page([make_task(focus[2], display="finished")] + OTHER, count=1000, page_count=4),
+        (11, 2): page(OTHER, count=1000, page_count=4),                 # 没有 SaveAnna，但 0 还没找到 → 不停
+        (11, 3): page([make_task(focus[0], display="finished")], count=1000, page_count=4),
+    })
+    r = services.sync_115(conn, client, 500, 3, auto=True)
+    # 第 3 页找到 0 之后还不会停（这一页有 SaveAnna 任务），第 4 页没有 → 停
+    assert [(c[1], c[3]) for c in client.calls if c[0] == "list_tasks"] == [(1, 12), (1, 9), (1, 11), (2, 11), (3, 11), (4, 11)]
+    assert r["stopped_by"] == "end" and r["pending_missing"] == 0 and r["tasks_changed"] == 2  # 0、3 状态变了
+    rows = {row[0]: row[1] for row in conn.execute("SELECT info_hash, display_status FROM tasks")}
+    assert rows[focus[0]] == "finished" and rows[focus[3]] == "failed"
+
+
+def test_sync_115_by_status_reports_truncation_and_missing(conn, no_sleep):
+    focus = hashes(2)
+    db.replace_torrents(conn, [make_torrent(h) for h in focus], 1)
+    db.upsert_tasks(conn, [make_task(focus[0], display="finished")], 1)
+    # 非自动模式、最大 1 页：下载中列表有 2 页 → 没拉完 → 提示；stale 不会被清理
+    client = Fake115({(12, 1): page([make_task("f" * 40)], count=600, page_count=2),
+                      (9, 1): page([make_task(focus[0], display="finished")], count=1, page_count=1)})
+    r = services.sync_115(conn, client, 500, 1, auto=False, must_find={focus[1]})
+    assert "上限 1 页" in r["hint"] and r["tasks_removed"] == 0 and r["pending_missing"] == 1
+    # 自动模式下没找到 must_find → 单独提示
+    client = Fake115({(12, 1): page([], count=0, page_count=0), (9, 1): page([], count=0, page_count=0),
+                      (11, 1): page([], count=0, page_count=0)})
+    r = services.sync_115(conn, client, 500, 3, auto=True, must_find={focus[1]})
+    assert r["pending_missing"] == 1 and "未在任何状态列表里找到" in r["hint"]
 
 
 def test_sync_115_full_coverage_removes_missing_tasks(conn, no_sleep):
@@ -47,61 +80,17 @@ def test_sync_115_full_coverage_removes_missing_tasks(conn, no_sleep):
     client = Fake115({1: page([make_task(focus[0], display="finished")], count=1000, page_count=50)})
     r = services.sync_115(conn, client, 500, 3, auto=True, full=True)
     assert r["mode"] == "full" and r["stopped_by"] == "end" and r["tasks_removed"] == 1
+    assert r["count"] == 1000 and r["page_count"] == 50 and r["counts"] == {}
     assert [row[0] for row in conn.execute("SELECT info_hash FROM tasks")] == [focus[0]]
 
 
-def test_sync_115_auto_ignores_max_pages(conn, no_sleep):
+def test_sync_115_full_auto_ignores_max_pages(conn, no_sleep):
     focus = hashes(2)
     db.replace_torrents(conn, [make_torrent(h) for h in focus], 1)
     client = Fake115({1: page([make_task(focus[0])], count=1000, page_count=50), 2: page([make_task(focus[1])], count=1000, page_count=50)})
-    r = services.sync_115(conn, client, 500, 1, auto=True)
+    r = services.sync_115(conn, client, 500, 1, auto=True, full=True)
     assert r["pages_fetched"] == 3 and r["stopped_by"] == "end"  # 第 3 页为空 → 列表到底
     assert r["quota"] == 100  # 空页不覆盖已取到的配额
-
-
-def test_sync_115_incremental_stops_at_first_unchanged_page(conn, no_sleep):
-    """库里有任务时默认增量：第一页与库一致且无进行中任务 → 只拉 1 页。"""
-    focus = hashes(4)
-    db.replace_torrents(conn, [make_torrent(h) for h in focus], 1)
-    db.upsert_tasks(conn, [make_task(h, display="finished") for h in focus[:2]], 1)  # 终态，与列表一致
-    client = Fake115({1: page([make_task(h, display="finished") for h in focus[:2]], count=1000, page_count=50),
-                      2: page([make_task(h, display="failed") for h in focus[2:]], count=1000, page_count=50)})
-    r = services.sync_115(conn, client, 500, 3, auto=True)
-    assert r["mode"] == "incremental" and r["pages_fetched"] == 1 and r["stopped_by"] == "early"
-    assert r["tasks_changed"] == 0 and db.tasks_count(conn) == 2  # 第 2 页没拉，不会新增
-
-
-def test_sync_115_incremental_follows_changes_and_pending(conn, no_sleep):
-    """增量：有变化的页会继续；重试任务藏在深处（add_time 变了）也要找到；进行中任务必须刷新。"""
-    focus = hashes(6)
-    db.replace_torrents(conn, [make_torrent(h) for h in focus], 1)
-    # 库里：0 终态、1 进行中（其实在第 3 页）、2 失败（第 2 页被重试 → add_time 变了）、3/4/5 终态
-    db.upsert_tasks(conn, [make_task(focus[0], display="finished"), make_task(focus[1], display="downloading"),
-                           make_task(focus[2], display="failed", add_time=100),
-                           make_task(focus[3], display="finished"), make_task(focus[4], display="failed"),
-                           make_task(focus[5], display="finished")], 1)
-    client = Fake115({
-        1: page([make_task(focus[0], display="finished"), make_task(focus[3], display="finished")], count=1000, page_count=50),
-        2: page([make_task(focus[2], display="finished", add_time=200), make_task(focus[1], display="finished"),
-                 make_task(focus[4], display="failed")], count=1000, page_count=50),
-        3: page([make_task(focus[5], display="finished")], count=1000, page_count=50),
-    })
-    r = services.sync_115(conn, client, 500, 3, auto=True)
-    # 第 1 页全是终态且一致，但 pending 里还有进行中的 1 → 不停；第 2 页有重试变化并找到 1；第 3 页无变化 → 停
-    assert r["pages_fetched"] == 3 and r["stopped_by"] == "early" and r["pending_missing"] == 0
-    assert r["tasks_changed"] == 2
-    rows = {row[0]: (row[1], row[2]) for row in conn.execute("SELECT info_hash, add_time, display_status FROM tasks")}
-    assert rows[focus[1]] == (1700000000, "finished") and rows[focus[2]] == (200, "finished")
-    assert r["tasks_removed"] == 0  # 增量不清理
-
-
-def test_sync_115_incremental_reports_missing_must_find(conn, no_sleep):
-    focus = hashes(2)
-    db.replace_torrents(conn, [make_torrent(h) for h in focus], 1)
-    db.upsert_tasks(conn, [make_task(focus[0], display="finished")], 1)
-    client = Fake115({1: page([make_task(focus[0], display="finished")], count=1000, page_count=50)})
-    r = services.sync_115(conn, client, 500, 1, auto=False, must_find={focus[1]})
-    assert r["stopped_by"] == "cap" and r["pending_missing"] == 1 and "1 个未找到" in r["hint"]
 
 
 def test_classify(conn):
@@ -140,7 +129,8 @@ def test_submit_stream_batches_and_order(conn, no_sleep):
     db.replace_torrents(conn, [make_torrent(h) for h in new + retry + skip], 1)
     db.upsert_tasks(conn, [make_task(h, display="failed", url=f"magnet:?stored_{i}") for i, h in enumerate(retry)]
                     + [make_task(skip[0], display="finished")], 1)
-    client = Fake115({1: page([make_task(h) for h in new[:2] + retry], count=3000, page_count=6)})
+    client = Fake115({(12, 1): page([make_task(h) for h in new[:2] + retry], count=3000, page_count=1),
+                      (9, 1): page([], count=0, page_count=0), (11, 1): page([], count=0, page_count=0)})
     events = list(services.submit_stream(conn, client, new + retry + skip, "359"))
     kinds = [e["type"] for e in events]
     assert kinds[0] == "start" and kinds[-1] == "done"
@@ -153,8 +143,8 @@ def test_submit_stream_batches_and_order(conn, no_sleep):
     assert adds[0][1] == ["magnet:?stored_0", "magnet:?stored_1", "magnet:?stored_2"] and adds[0][2] == "359"
     assert len(adds[1][1]) == 115 and len(adds[2][1]) == 5
     assert adds[1][1][0] == services.build_magnet(new[0], f"t_{new[0][:6]}.torrent")
-    list_calls = [c[1] for c in client.calls if c[0] == "list_tasks"]
-    assert list_calls == [1, 2]  # 提交后自动模式刷新：第 1 页取到任务，第 2 页为空则停
+    list_calls = [(c[1], c[3]) for c in client.calls if c[0] == "list_tasks"]
+    assert list_calls == [(1, 12), (1, 9), (1, 11)]  # 提交后按状态刷新，刚提交的都在下载中列表里找到
     done = events[-1]
     assert done["summary"] == {"added": 120, "retried": 3, "delete_failed": 0, "add_failed": 0}
     assert done["sync"]["tasks_kept"] == 5

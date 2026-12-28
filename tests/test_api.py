@@ -62,15 +62,17 @@ def test_export_endpoints(client):
 
 def test_sync_115_endpoint(client):
     fake = client.fake
-    fake.pages = {1: {"state": True, "tasks": [make_task(client.ids[0], display="downloading"), make_task("f" * 40)],
-                      "count": 5000, "page_count": 10, "quota": 947, "total": 2000},
-                  2: {"state": True, "tasks": [make_task("e" * 40)], "count": 5000, "page_count": 10,
-                      "quota": 947, "total": 2000}}
+    fake.pages = {(12, 1): {"state": True, "tasks": [make_task(client.ids[0], display="downloading"), make_task("f" * 40)],
+                            "count": 2, "page_count": 1, "quota": 947, "total": 2000},
+                  (9, 1): {"state": True, "tasks": [make_task("e" * 40)], "count": 1, "page_count": 1,
+                           "quota": 947, "total": 2000},
+                  (11, 1): {"state": True, "tasks": [], "count": 0, "page_count": 0, "quota": 947, "total": 2000}}
     r = client.post("/api/sync/115", params={"page_size": 500, "max_pages": 3, "auto": True})
     assert r.status_code == 200
     d = r.json()
-    assert d["tasks_kept"] == 1 and d["stopped_by"] == "early" and d["quota"] == 947
+    assert d["tasks_kept"] == 1 and d["stopped_by"] == "end" and d["quota"] == 947
     assert d["mode"] == "incremental" and d["tasks_changed"] == 1
+    assert d["counts"] == {"active": 2, "failed": 1, "finished": 0}
     m = client.get("/api/meta").json()
     assert m["115"]["quota"] == 947 and m["tasks_count"] == 2
     # 全量模式会清理已不在 115 的任务（ids[1] 没再出现）
@@ -90,7 +92,9 @@ def test_submit_preview_and_stream(client):
     ids = client.ids
     r = client.post("/api/submit/preview", json={"btih": ids})
     assert r.json() == {"new": 2, "retry": 1, "skipped": {"finished": 1}, "unknown": 0, "total": 3}
-    client.fake.pages = {1: {"state": True, "tasks": [make_task(h) for h in ids], "count": 4, "page_count": 1}}
+    client.fake.pages = {(12, 1): {"state": True, "tasks": [make_task(h) for h in ids], "count": 4, "page_count": 1},
+                         (9, 1): {"state": True, "tasks": [], "count": 0, "page_count": 0},
+                         (11, 1): {"state": True, "tasks": [], "count": 0, "page_count": 0}}
     r = client.post("/api/submit", json={"btih": ids, "wp_path_id": "359"})
     assert r.status_code == 200
     events = [json.loads(line) for line in r.text.splitlines() if line.strip()]

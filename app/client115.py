@@ -136,10 +136,15 @@ class Client115:
         return _check(self._http.post(url, params=params, data=data, headers=headers), action)
 
     # ---- 离线下载接口 --------------------------------------------------------
-    def list_tasks(self, page: int, page_size: int) -> dict:
-        """任务列表（无需 sign）。返回含 tasks / count / page_count / quota / total。"""
-        return self._post_empty(CD_WEB, {"ac": "task_lists", "page": page, "page_size": page_size},
-                                "task_lists")
+    def list_tasks(self, page: int, page_size: int, stat: int | None = None) -> dict:
+        """任务列表（无需 sign）。返回含 tasks / count / page_count / quota / total。
+
+        ``stat`` 按状态过滤：12 = 下载中 + 等待中，9 = 失败 + 违规，11 = 下载成功。
+        """
+        params: dict[str, Any] = {"ac": "task_lists", "page": page, "page_size": page_size}
+        if stat is not None:
+            params["stat"] = stat
+        return self._post_empty(CD_WEB, params, "task_lists")
 
     def get_sign(self) -> tuple[str, int]:
         """写接口需要的 (sign, time)。"""

@@ -124,8 +124,10 @@
     $('#quota-left').textContent = m.quota ?? '–';
     $('#quota-total').textContent = m.total ?? '–';
     const parts = [];
-    if (m.count != null) parts.push(`115 共 ${m.count} 条任务 / ${m.page_count} 页`);
-    if (m.synced_at) parts.push(`${ago(m.synced_at)}${m.mode === 'incremental' ? '增量' : '全量'}同步`);
+    // 115 自己的三个计数（全部任务，含个人下载），与我们只统计死种/濒危种子的口径不同
+    if (m.counts && m.counts.active != null) parts.push(`115 全部任务：下载中 ${m.counts.active} · 失败 ${m.counts.failed} · 完成 ${m.counts.finished}`);
+    else if (m.count != null) parts.push(`115 共 ${m.count} 条任务 / ${m.page_count} 页`);
+    if (m.synced_at) parts.push(`${ago(m.synced_at)}${m.mode === 'incremental' ? '按状态' : '全量'}同步`);
     if (m.pages_fetched) {
       parts.push(`拉取 ${m.pages_fetched} 页，SaveAnna ${m.tasks_kept} 条` + (m.mode === 'incremental' ? `（${m.tasks_changed ?? 0} 条有变化）` : ''));
     }
@@ -147,6 +149,7 @@
       if (onclick) d.onclick = onclick;
       el.appendChild(d);
     };
+    add('仅统计死种 / 濒危种子', 'scope', '下面的数字只算种子库里的死种 / 濒危种子；115 页面上的「下载中」等数字是全部任务（含等待中和你的个人下载），口径不同');
     m.focus_danger.forEach((d) => add(`<b>${s.by_danger[d] || 0}</b> ${esc(m.danger_labels[d])}`, '', `其中未保存 ${s.by_danger_unsaved[d] || 0} 条`));
     add(`<b>${s.unsaved}</b> 未保存`, 'warn', '既没有被认领，也没有网盘提交');
     const pickStatus = (k) => { F.status = k; $('#f-status').value = k; reload(); };
@@ -280,7 +283,7 @@
       state.meta['115'] = r;
       await Promise.all([loadMeta(), loadStats()]);
       if (r.hint) toast(r.hint, 'warn', 10000);
-      else toast(`${r.mode === 'incremental' ? '增量' : '全量'}同步完成：拉取 ${r.pages_fetched} 页，${r.tasks_changed ?? r.tasks_kept} 条有变化`, 'ok', 4000);
+      else toast(`${r.mode === 'incremental' ? '按状态' : '全量'}同步完成：拉取 ${r.pages_fetched} 页，${r.tasks_changed ?? r.tasks_kept} 条有变化`, 'ok', 4000);
       if (full) { S.fullSync = false; S.save(); $('#in-full').checked = false; }  // 全量只生效一次
       await Promise.all([loadList(), loadAccount(true)]);
     } catch (e) { $('#s115-info').textContent = ''; toast(e.message, 'error', 10000); }

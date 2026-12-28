@@ -58,6 +58,16 @@ def test_list_tasks_request_shape(tmp_path):
     assert seen["origin"] == "https://115.com" and seen["referer"] == "https://115.com/"
 
 
+def test_list_tasks_with_stat_filter(tmp_path):
+    seen = {}
+
+    def handler(request):
+        seen["params"] = dict(request.url.params)
+        return httpx.Response(200, json={"state": True, "tasks": [], "count": 0})
+    make_client(tmp_path, handler).list_tasks(3, 500, stat=11)
+    assert seen["params"] == {"ac": "task_lists", "page": "3", "page_size": "500", "stat": "11"}
+
+
 def test_get_sign(tmp_path):
     def handler(request):
         assert request.method == "GET"

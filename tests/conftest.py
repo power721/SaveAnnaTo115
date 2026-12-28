@@ -45,10 +45,11 @@ class Fake115:
         if name in self.fail:
             raise self.fail[name]
 
-    def list_tasks(self, page, page_size):
-        self.calls.append(("list_tasks", page, page_size))
+    def list_tasks(self, page, page_size, stat=None):
+        self.calls.append(("list_tasks", page, page_size, stat))
         self._maybe("list_tasks")
-        return self.pages.get(page, {"tasks": [], "count": 0, "page_count": 0})
+        key = (stat, page) if stat is not None else page  # 按状态拉时用 (stat, page) 作键
+        return self.pages.get(key, {"tasks": [], "count": 0, "page_count": 0})
 
     def get_sign(self):
         self.calls.append(("get_sign",))

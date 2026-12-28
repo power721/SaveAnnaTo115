@@ -51,8 +51,10 @@ def is_incomplete(display_status: str | None, percent: Any) -> bool:
 
 # ---- 115 任务同步 ---------------------------------------------------------
 
-# 进行中的状态：每次遇到都要刷新；库里的进行中任务也是增量同步"必须找到"的目标
+# 进行中的状态：库里的进行中任务是同步时"必须找到"的目标
 ACTIVE_STATUS = ("waiting", "downloading", "paused")
+# 按状态拉取的三个列表：(名称, stat, 中文)；stat=12 下载中+等待中，9 失败+违规，11 成功
+STATUS_LISTS = (("active", 12, "下载中"), ("failed", 9, "失败"), ("finished", 11, "成功"))
 
 
 def sync_115(conn: sqlite3.Connection, client: client115.Client115, page_size: int,
@@ -65,16 +67,15 @@ def sync_115(conn: sqlite3.Connection, client: client115.Client115, page_size: i
 def _sync_115(conn: sqlite3.Connection, client: client115.Client115, page_size: int,
               max_pages: int, auto: bool, full: bool = False,
               must_find: set[str] | None = None) -> dict:
-    """逐页拉取 115 任务，只保存 info_hash 命中种子表的任务（即 SaveAnna 磁力）。
+    """拉取 115 任务，只保存 info_hash 命中种子表的任务（即 SaveAnna 磁力）。
 
-    - 全量（库里没有任务，或 ``full=True``）：逐页拉取，某一页没有任何 SaveAnna 任务时提前停止
-      （其后都是用户的其它任务，不会入库）；若完整覆盖了 SaveAnna 区间，则删除库里已不在 115 的任务。
-    - 增量（默认）：遇到一整页"没有变化"就停。有变化 = 库里没有的（新任务）、add_time 或状态变了的
-      （重试 / 完成 / 失败）、进行中的（刷新进度）。另外 ``must_find``（刚提交 / 重试的）和库里的进行中任务
-      是必须找到的目标，没找到之前不会停。
-      之所以不能按时间水位线截断：115 列表大致按 add_time 倒序，但重试过的任务会留在原来的位置
-      （只更新 add_time），可能藏在很深的地方。
-    - ``auto`` 为真时忽略 max_pages，拉到早停为止（硬上限 AUTO_MAX_PAGES）。
+    - 默认按状态拉取（stat=12 下载中 / 等待中，stat=9 失败 / 违规，stat=11 成功）：
+      进行中和失败列表不长，全部拉完；成功列表很长（大半是用户的个人任务），拉到某一页没有
+      SaveAnna 任务为止。这样每次都能拿到进行中 / 失败任务的全量最新状态，且不依赖列表顺序
+      （115 的列表里重试过的任务会留在原位置）。库里的进行中任务和 ``must_find``（刚提交 / 重试的）
+      是必须找到的目标：它们离开了下载中列表，就一定要在失败或成功列表里找到，否则继续往后翻。
+    - ``full=True``：不分状态逐页拉取，某一页没有 SaveAnna 任务即停；完整覆盖时删除库里已不在 115 的任务。
+    - ``auto`` 为真时忽略 max_pages（每个列表的页数上限改为 AUTO_MAX_PAGES）。
     """
     page_size = config.clamp(page_size, *config.PAGE_SIZE_RANGE)
     max_pages = config.clamp(max_pages, *config.MAX_PAGES_RANGE)
@@ -82,67 +83,80 @@ def _sync_115(conn: sqlite3.Connection, client: client115.Client115, page_size: 
     hashes = db.focused_hashes(conn)
     now = int(time.time())
 
-    incremental = not full and db.tasks_count(conn) > 0
     known: dict[str, tuple[int, str]] = {}
     pending: set[str] = set()
-    if incremental:
-        for h, add_time, status in conn.execute("SELECT info_hash, add_time, display_status FROM tasks"):
-            known[h] = (int(add_time), status)
-            if status in ACTIVE_STATUS:
-                pending.add(h)
-        pending |= {h for h in (must_find or ()) if h}
+    for h, add_time, status in conn.execute("SELECT info_hash, add_time, display_status FROM tasks"):
+        known[h] = (int(add_time), status)
+        if status in ACTIVE_STATUS:
+            pending.add(h)
+    pending |= {h for h in (must_find or ()) if h}
 
-    page, fetched, kept, pages_done, changed = 1, 0, 0, 0, 0
-    info: dict = {"count": None, "page_count": None, "quota": None, "total": None}
-    stopped_by, last_page_interesting = "cap", False
-    while page <= cap:
-        if page > 1:
-            time.sleep(config.PAGE_DELAY)
-        d = client.list_tasks(page, page_size)
-        for k in info:  # 空页可能不带这些字段，不要用空值覆盖已取到的
-            if d.get(k) is not None:
-                info[k] = d.get(k)
-        tasks = d.get("tasks") or []
-        pages_done, fetched = page, fetched + len(tasks)
+    info: dict = {"quota": None, "total": None, "count": None, "page_count": None}
+    counts: dict[str, Any] = {}
+    pages, fetched, kept, changed = 0, 0, 0, 0
+    truncated, removed, stopped_by = False, 0, "done"
+
+    def take(tasks: list) -> int:
+        """入库本页的 SaveAnna 任务，返回条数；顺带统计变化、消掉已找到的目标。"""
+        nonlocal kept, changed
         sa = [t for t in tasks if str(t.get("info_hash") or "").lower() in hashes]
         if sa:
             db.upsert_tasks(conn, sa, now)
         kept += len(sa)
-        interesting = 0
         for t in sa:
             h = str(t.get("info_hash") or "").lower()
             k = known.get(h)
-            is_changed = k is None or k != (int(t.get("add_time") or 0), str(t.get("display_status") or ""))
-            if is_changed or t.get("display_status") in ACTIVE_STATUS or h in pending:
-                interesting += 1
-            changed += int(is_changed)
+            changed += int(k is None or k != (int(t.get("add_time") or 0), str(t.get("display_status") or "")))
             pending.discard(h)
-        last_page_interesting = bool(sa) if not incremental else interesting > 0
-        if not tasks:
-            stopped_by = "end"
-            break
-        if not last_page_interesting and not pending:
-            stopped_by = "early"
-            break
-        if info["page_count"] and page >= int(info["page_count"]):
-            stopped_by = "end"
-            break
-        page += 1
+        return len(sa)
+
+    lists: list[tuple[int | None, str | None]] = [(None, None)] if full else [(stat, name) for name, stat, _ in STATUS_LISTS]
+    for stat, name in lists:
+        page, done = 1, False
+        while page <= cap:
+            if pages:
+                time.sleep(config.PAGE_DELAY)
+            d = client.list_tasks(page, page_size, stat)
+            tasks = d.get("tasks") or []
+            for k in ("quota", "total"):  # 空页可能不带这些字段，不要用空值覆盖已取到的
+                if d.get(k) is not None:
+                    info[k] = d.get(k)
+            if stat is None and tasks:  # 总数 / 总页数只在非空页上更新
+                info["count"], info["page_count"] = d.get("count"), d.get("page_count")
+            if name:
+                counts[name] = d.get("count")
+            pages, fetched = pages + 1, fetched + len(tasks)
+            n_sa = take(tasks)
+            page_count = int(d.get("page_count") or 0)
+            if not tasks or (page_count and page >= page_count):
+                if stopped_by == "done":
+                    stopped_by = "end"
+                done = True
+                break
+            if not n_sa and not pending and stat in (None, 11):
+                stopped_by = "early"  # 全量 / 成功列表：这一页起没有 SaveAnna 任务了
+                done = True
+                break
+            page += 1
+        if not done:
+            truncated = True
 
     # 只有全量且完整覆盖时才能断定"没拉到的任务已不在 115 上"
-    removed = db.delete_tasks_not_synced(conn, now) if (not incremental and stopped_by != "cap") else 0
+    if full and not truncated:
+        removed = db.delete_tasks_not_synced(conn, now)
     hint = ""
-    if stopped_by == "cap" and (last_page_interesting or pending):
-        what = "仍有 SaveAnna 任务" if not incremental else f"仍有变化的任务（{len(pending)} 个未找到）"
-        hint = (f"已达{'自动模式' if auto else '最大页数'}上限 {cap} 页，{what}，可能未取完"
-                f"（115 共 {info['page_count']} 页）")
+    if truncated:
+        hint = (f"已达{'自动模式' if auto else '最大页数'}上限 {cap} 页，仍有任务未拉完，"
+                f"可调大页数或开启自动模式")
+    elif pending:
+        hint = (f"{len(pending)} 个进行中的任务未在任何状态列表里找到（可能已被暂停或删除），"
+                f"可用「全量同步」核对")
     result = {
-        "mode": "incremental" if incremental else "full",
-        "pages_fetched": pages_done, "tasks_fetched": fetched, "tasks_kept": kept,
-        "tasks_changed": changed if incremental else None, "tasks_removed": removed,
-        "pending_missing": len(pending),
-        "stopped_by": stopped_by, "hint": hint, "auto": auto,
-        "page_size": page_size, "max_pages": max_pages, **info, "synced_at": now,
+        "mode": "full" if full else "incremental",
+        "pages_fetched": pages, "tasks_fetched": fetched, "tasks_kept": kept,
+        "tasks_changed": changed, "tasks_removed": removed, "counts": counts,
+        "pending_missing": len(pending), "stopped_by": stopped_by, "hint": hint,
+        "auto": auto, "page_size": page_size, "max_pages": max_pages, **info, "synced_at": now,
     }
     db.meta_set(conn, {"last_115_sync": now, "115_meta": json.dumps(result, ensure_ascii=False)})
     return result

@@ -73,6 +73,7 @@ select { padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px; ba
 .chipstat.click:hover { border-color: var(--accent); color: var(--accent); }
 .chipstat.warn { border-color: #f3d9a4; background: #fff7e6; color: var(--warn); }
 .chipstat.muted { color: var(--muted); }
+.chipstat.scope { border: none; background: transparent; color: var(--muted); padding-left: 0; cursor: help; }
 .chipstat b { font-size: 14px; }
 
 /* 筛选 */
