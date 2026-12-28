@@ -20,6 +20,7 @@ SIGN_URL = "https://115.com/"
 FILES_URL = "https://webapi.115.com/files"
 NAV_URL = "https://my.115.com/"
 INDEX_URL = "https://115.com/index.php"
+SHARE_URL = "https://webapi.115.com/share"
 # 目录列表固定参数：nf=1 只列文件夹，stdir=1 返回面包屑 path
 FOLDER_PARAMS: dict[str, str] = {
     "aid": "1", "type": "0", "show_dir": "1", "fc_mix": "0", "natsort": "1",
@@ -67,6 +68,28 @@ def parse_cookie(text: str) -> dict[str, str]:
 def uid_from_cookie(jar: dict[str, str]) -> str:
     """写接口需要的 uid 是 ``UID`` cookie 下划线前的数字部分。"""
     return jar.get("UID", "").split("_", 1)[0]
+
+
+def share_fields(d: dict) -> dict:
+    """把 115 分享接口里的一个分享（shareinfo 的 data 或 slist 的一条）整理成统一字段。"""
+    def integer(key: str) -> int:
+        try:
+            return int(d.get(key) or 0)
+        except (TypeError, ValueError):
+            return 0
+    return {
+        "share_code": str(d.get("share_code") or ""),
+        "share_url": str(d.get("share_url") or ""),
+        "receive_code": str(d.get("receive_code") or ""),
+        "share_duration": integer("share_duration"),
+        "share_ex_time": integer("share_ex_time"),
+        "share_state": integer("share_state"),
+        "share_state_text": str(d.get("share_state_text") or ""),
+        "share_title": str(d.get("share_title") or ""),
+        "folder_count": integer("folder_count"),
+        "file_size": integer("file_size"),
+        "create_time": integer("create_time"),
+    }
 
 
 def _check(resp: httpx.Response, action: str) -> dict:
@@ -204,6 +227,40 @@ class Client115:
         data: dict[str, Any] = {"pid": str(pid), "format": "json"}
         data.update({f"fid[{i}]": str(f) for i, f in enumerate(fids)})
         return self._post_form(FILES_URL + "/move", {}, data, "files/move")
+
+    # ---- 链接分享 ----------------------------------------------------------
+    def share_send(self, file_ids: list[str]) -> dict:
+        """创建分享，返回其中的分享信息（share_code 等）。同一批条目必须在同一个目录下。"""
+        data = {"user_id": self.uid(), "file_ids": ",".join(str(f) for f in file_ids),
+                "ignore_warn": "1", "is_asc": "0", "order": "file_size"}
+        d = self._post_form(SHARE_URL + "/send", {}, data, "share/send")
+        payload = d["data"] if isinstance(d.get("data"), dict) else d
+        if not payload.get("share_code"):
+            raise ApiError115("share/send", "响应里没有 share_code")
+        return payload
+
+    def share_update(self, share_code: str, receive_code: str = "",
+                     share_duration: int = config.SHARE_DURATION) -> dict:
+        """修改分享配置：默认改为长期有效。receive_code 留空则不传，保留 115 生成的提取码。"""
+        data: dict[str, Any] = {"share_code": share_code, "share_duration": share_duration, "format": "json"}
+        if receive_code:
+            data["receive_code"] = receive_code
+        d = self._post_form(SHARE_URL + "/updateshare", {}, data, "share/updateshare")
+        return d["data"] if isinstance(d.get("data"), dict) else d
+
+    def share_info(self, share_code: str) -> dict:
+        """一个分享的当前信息（share_state / receive_code / share_url / share_ex_time ...）。"""
+        d = self._get(SHARE_URL + "/shareinfo", {"share_code": share_code}, "share/shareinfo")
+        if not isinstance(d.get("data"), dict):
+            raise ApiError115("share/shareinfo", "响应缺少 data")
+        return share_fields(d["data"])
+
+    def share_list(self, offset: int = 0, limit: int = 100) -> dict:
+        """自己的全部分享（含已取消的）：{"count": 总数, "items": [分享信息...]}。"""
+        d = self._get(SHARE_URL + "/slist", {"offset": offset, "limit": limit, "show_cancel_share": 1,
+                                              "share_state": 0}, "share/slist")
+        items = [share_fields(it) for it in (d.get("list") or []) if isinstance(it, dict)]
+        return {"count": int(d.get("count") or 0), "offset": offset, "limit": limit, "items": items}
 
     # ---- 账号与空间 ----------------------------------------------------------
     def user_info(self) -> dict:

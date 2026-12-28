@@ -126,6 +126,30 @@ td.empty { text-align: center; color: var(--muted); padding: 40px; }
 .ok { color: var(--ok); font-size: 12px; }
 .warn { color: var(--warn); font-size: 12px; }
 .time { color: var(--muted); font-size: 12px; }
+.dim { color: var(--muted); }
+
+/* 分享 */
+.shcell { min-width: 150px; }
+.sharelink { padding: 1px 8px; border: 1px solid #86b7ff; border-radius: 999px; background: #eff6ff; color: #1e40af; cursor: pointer; font-size: 12px; line-height: 18px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.sharelink:hover { background: #dbeafe; }
+.badge.sh-invalid { background: #fee2e2; color: #991b1c; }
+.btn.share { border-color: #86b7ff; color: #1e40af; background: #eff6ff; }
+.btn.share:hover:not(:disabled) { background: #dbeafe; }
+#f-share { width: 130px; }
+dialog.wide { width: min(880px, 94vw); }
+#share-code { width: 80px; padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px; font-family: ui-monospace, Menlo, monospace; }
+#share-options { margin-top: 10px; }
+.share-list { list-style: none; margin: 10px 0 0; padding: 0; max-height: 62vh; overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
+.share-list li.empty { padding: 20px; text-align: center; color: var(--muted); }
+.share-item { padding: 8px 10px; border-bottom: 1px solid var(--line); }
+.share-item:last-child { border-bottom: none; }
+.share-item.invalid .sharelink { border-color: #fca5a5; background: #fef2f2; color: var(--err); }
+.share-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.share-torrents { list-style: none; margin: 6px 0 0; padding: 6px 10px; background: #fafbfc; border-radius: 6px; max-height: 260px; overflow: auto; }
+.share-torrents li { display: flex; align-items: baseline; gap: 8px; padding: 2px 0; white-space: normal; word-break: break-all; }
+.share-torrents li.empty { color: var(--muted); justify-content: center; padding: 10px; }
+.share-torrents .tn { flex: 1; }
+.share-torrents .info { white-space: nowrap; }
 
 /* 分页 */
 .pager { display: flex; align-items: center; gap: 10px; padding: 10px 20px; }
@@ -140,7 +164,8 @@ dialog .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top
 .warnbox { margin-top: 10px; padding: 8px 10px; border-radius: 6px; background: #fff7e6; color: var(--warn); border: 1px solid #f3d9a4; }
 .progress { height: 6px; background: #e5e7eb; border-radius: 3px; overflow: hidden; margin: 10px 0 8px; }
 .progress div { height: 100%; width: 0; background: var(--accent); transition: width .3s; }
-#submit-log { margin: 0; max-height: 260px; overflow: auto; background: #0f172a; color: #e2e8f0; padding: 10px; border-radius: 8px; font-size: 12px; white-space: pre-wrap; }
+#submit-log, #share-log { margin: 0; max-height: 260px; overflow: auto; background: #0f172a; color: #e2e8f0; padding: 10px; border-radius: 8px; font-size: 12px; white-space: pre-wrap; }
+#share-log { max-height: 320px; }
 .breadcrumb { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; margin-bottom: 8px; color: var(--muted); }
 .crumb { border: none; background: none; color: var(--accent); cursor: pointer; padding: 2px 4px; }
 .crumb:hover { text-decoration: underline; }

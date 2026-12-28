@@ -110,3 +110,66 @@ def test_export_filtered_and_selected(conn):
     assert e["source"] == "filtered" and e["count"] == 2 and e["filters"]["status"] == "none"
     e2 = queries.export_torrents(conn, btih_list=[ids[3], ids[0], ids[0]])
     assert e2["source"] == "selected" and [it["btih"] for it in e2["items"]] == [ids[0], ids[3]]
+
+
+def add_shares(conn, ids):
+    db.upsert_shares(conn, [
+        {"share_code": "s1", "share_url": "https://115cdn.com/s/s1", "receive_code": "1a2b", "share_state": 1,
+         "share_state_text": "正常", "created_at": 10},
+        {"share_code": "s2", "share_url": "https://115cdn.com/s/s2", "receive_code": "", "share_state": 4,
+         "share_state_text": "已取消", "created_at": 20}], created_at=1)
+    db.upsert_share_items(conn, [{"btih": ids[0], "share_code": "s1", "cid": "10", "name": "a"},
+                                 {"btih": ids[3], "share_code": "s2", "cid": "13", "name": "b"}], 5)
+
+
+def test_filter_and_item_by_share_status(conn):
+    ids = seed(conn)
+    add_shares(conn, ids)
+    q = lambda **kw: [(it["btih"], it["share_group"]) for it in queries.list_torrents(conn, queries.TorrentQuery(**kw, page_size=100))["items"]]
+    assert q(share="shared") == [(ids[0], "shared")]
+    assert q(share="invalid") == [(ids[3], "invalid")]        # 所在分享已取消
+    assert q(share="unshared") == [(ids[1], "unshared"), (ids[5], "unshared"), (ids[2], "unshared"), (ids[4], "unshared")]
+    assert q(share="shared", status="failed") == [(ids[0], "shared")]  # 和其它筛选条件叠加
+    assert q(share="bogus") == q()  # 未知取值忽略
+    it = queries.list_torrents(conn, queries.TorrentQuery(share="shared"))["items"][0]
+    assert it["share"] == {"share_code": "s1", "url": "https://115cdn.com/s/s1", "receive_code": "1a2b",
+                           "link": "https://115cdn.com/s/s1?password=1a2b", "state": 1, "state_text": "正常", "shared_at": 5}
+    none = queries.list_torrents(conn, queries.TorrentQuery(share="unshared"))["items"][0]
+    assert none["share"] is None
+    assert queries.torrent_ids(conn, queries.TorrentQuery(share="invalid")) == [ids[3]]
+
+
+def test_stats_counts_by_share(conn):
+    ids = seed(conn)
+    assert queries.stats(conn)["by_share"] == {"unshared": 6, "shared": 0, "invalid": 0}
+    add_shares(conn, ids)
+    s = queries.stats(conn)
+    assert s["by_share"] == {"unshared": 4, "shared": 1, "invalid": 1} and s["share_order"] == ["unshared", "shared", "invalid"]
+
+
+def test_list_shares_and_share_torrents(conn):
+    ids = seed(conn)
+    assert queries.list_shares(conn) == {"count": 0, "items": [], "labels": queries.SHARE_LABEL}
+    add_shares(conn, ids)
+    lst = queries.list_shares(conn)
+    assert lst["count"] == 2 and [x["share_code"] for x in lst["items"]] == ["s2", "s1"]  # 新的在前
+    assert [(x["torrent_count"], x["active"], x["share_group"], x["link"]) for x in lst["items"]] == [
+        (1, False, "invalid", "https://115cdn.com/s/s2"), (1, True, "shared", "https://115cdn.com/s/s1?password=1a2b")]
+    st = queries.share_torrents(conn, "s1")
+    assert st["count"] == 1 and st["items"][0]["btih"] == ids[0] and st["items"][0]["name"] == "annas_archive_a.torrent"
+    assert st["link"] == "https://115cdn.com/s/s1?password=1a2b" and st["state_text"] == "正常"
+    assert queries.share_torrents(conn, "nope") == {"share_code": "nope", "count": 0, "items": []}
+    # 导出 JSON 里每个种子带分享信息
+    e = queries.export_torrents(conn, btih_list=[ids[0]])
+    assert e["items"][0]["share"]["share_code"] == "s1"
+
+
+def test_share_text_lists_torrents_per_active_share(conn):
+    ids = seed(conn)
+    assert queries.share_text(conn) == ""
+    add_shares(conn, ids)
+    block = ("分享 1\n链接：https://115cdn.com/s/s1?password=1a2b\n提取码：1a2b\n"
+             "包含 1 个种子（info_hash  种子文件夹名）：\n" f"{ids[0]}  a\n")
+    assert queries.share_text(conn) == block          # s2 已取消，不输出
+    assert queries.share_text(conn, "s1") == block
+    assert queries.share_text(conn, "s2") == ""

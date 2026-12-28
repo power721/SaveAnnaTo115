@@ -136,6 +136,51 @@ def test_move_files_form(tmp_path):
     make_client(tmp_path, handler).move_files(["11", "22"], "100")
 
 
+def test_share_endpoints_request_shape(tmp_path):
+    def handler(request):
+        p, f = dict(request.url.params), form_of(request)
+        assert request.headers["cookie"].startswith("UID=123_abc")
+        if request.url.path == "/share/send":
+            # user_id 是 UID cookie 下划线前的数字；file_ids 用逗号连接
+            assert request.method == "POST" and f["user_id"] == ["123"] and f["file_ids"] == ["11,22,33"]
+            assert f["ignore_warn"] == ["1"] and f["is_asc"] == ["0"] and f["order"] == ["file_size"]
+            return httpx.Response(200, json={"state": True, "data": {
+                "share_code": "abc", "share_url": "https://115cdn.com/s/abc", "receive_code": "zef1"}})
+        if request.url.path == "/share/updateshare":
+            assert f["share_code"] == ["abc"] and f["share_duration"] == ["-1"] and f["format"] == ["json"]
+            assert f["receive_code"] == ["1a2b"]
+            return httpx.Response(200, json={"state": True, "data": {"share_code": "abc", "receive_code": "1a2b"}})
+        if request.url.path == "/share/shareinfo":
+            assert p == {"share_code": "abc"}
+            return httpx.Response(200, json={"state": True, "data": {
+                "share_code": "abc", "share_state": 1, "share_ex_time": "-1", "folder_count": "2"}})
+        assert request.url.path == "/share/slist"
+        assert p == {"offset": "0", "limit": "100", "show_cancel_share": "1", "share_state": "0"}
+        return httpx.Response(200, json={"state": True, "count": 2, "list": [{"share_code": "a"}, {"share_code": "b"}]})
+
+    c = make_client(tmp_path, handler)
+    assert c.share_send(["11", "22", "33"])["share_code"] == "abc"
+    assert c.share_update("abc", "1a2b")["receive_code"] == "1a2b"
+    info = c.share_info("abc")
+    assert info["share_code"] == "abc" and info["share_state"] == 1 and info["share_ex_time"] == -1
+    assert info["folder_count"] == 2 and info["share_state_text"] == ""
+    d = c.share_list(0)
+    assert d["count"] == 2 and [i["share_code"] for i in d["items"]] == ["a", "b"]
+
+
+def test_share_edge_cases(tmp_path):
+    def handler(request):
+        assert "receive_code" not in form_of(request)  # 留空 = 不传，保留 115 生成的提取码
+        return httpx.Response(200, json={"state": True, "data": {"share_url": "x"}})
+    assert make_client(tmp_path, handler).share_update("abc") == {"share_url": "x"}
+    # share/send 的响应里没有 share_code → 当作失败
+    with pytest.raises(client115.ApiError115):
+        make_client(tmp_path, lambda r: httpx.Response(200, json={"state": True, "data": {"foo": 1}})).share_send(["1"])
+    # shareinfo 没有 data
+    with pytest.raises(client115.ApiError115):
+        make_client(tmp_path, lambda r: httpx.Response(200, json={"state": True})).share_info("abc")
+
+
 def test_list_entries_requests_files_and_folders(tmp_path):
     def handler(request):
         p = dict(request.url.params)

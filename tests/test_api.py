@@ -8,12 +8,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import client115, config, db, main
-from tests.conftest import Fake115, hashes, make_task, make_torrent
+from tests.conftest import Fake115, entry, hashes, make_task, make_torrent
 
 
 @pytest.fixture
 def client(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DB_PATH", tmp_path / "api.db")
+    monkeypatch.setattr(config, "WP_PATH_ID", "")
     monkeypatch.setattr(config, "PAGE_DELAY", 0)
     monkeypatch.setattr(config, "BATCH_DELAY", 0)
     db.init_db()
@@ -127,3 +128,73 @@ def test_error_mapping(client, monkeypatch, tmp_path):
     assert client.post("/api/sync/115").status_code == 502
     with main.services.exclusive():
         assert client.post("/api/sync/115").status_code == 409
+        # 分享是流式接口：互斥错误以事件形式给出
+        r = client.post("/api/share", json={"wp_path_id": "100"})
+        assert r.status_code == 200 and json.loads(r.text.splitlines()[-1])["type"] == "error"
+        assert "正在进行" in json.loads(r.text.splitlines()[-1])["message"]
+
+
+def test_share_preview_stream_and_shares(client):
+    ids = client.ids
+    fake = client.fake
+    # 分享目录里有 ids[1] 的下载结果和一个无关条目；ids[1] 已完成 100%
+    fake.dir_items = [entry("f1"), entry("zz")]
+    fake.pages = {(12, 1): {"tasks": [], "count": 0, "page_count": 0},
+                  (11, 1): {"tasks": [make_task(ids[1], fid="f1")], "count": 1, "page_count": 1}}
+    r = client.post("/api/share/preview", json={"wp_path_id": "100", "per_share": 100})
+    assert r.status_code == 200
+    d = r.json()
+    assert d["total"] == 1 and d["batches"] == [1] and d["excluded"]["unknown"] == 1 and d["elsewhere"] == 0
+    assert not fake.sent  # 预演不创建分享
+
+    r = client.post("/api/share", json={"wp_path_id": "100", "receive_code": "1a2b"})
+    assert r.status_code == 200
+    events = [json.loads(line) for line in r.text.splitlines() if line.strip()]
+    assert events[0]["type"] == "progress" and events[-1]["type"] == "done"
+    assert events[-1]["summary"] == {"created": 1, "shared": 1, "failed": 0}
+    assert events[-1]["shares"][0]["link"] == "https://115cdn.com/s/code1?password=1a2b"
+    assert fake.sent == [["f1"]]
+
+    r = client.get("/api/shares").json()
+    assert r["count"] == 1 and r["items"][0]["torrent_count"] == 1 and r["items"][0]["receive_code"] == "1a2b"
+    r = client.get("/api/shares/code1/torrents").json()
+    assert r["count"] == 1 and r["items"][0]["btih"] == ids[1]
+    # 列表 / 导出按分享状态筛选
+    r = client.get("/api/torrents", params={"share": "shared"}).json()
+    assert r["total"] == 1 and r["items"][0]["share"]["share_code"] == "code1"
+    assert client.get("/api/torrents", params={"share": "unshared"}).json()["total"] == 3
+    assert client.get("/api/export", params={"share": "shared"}).json()["count"] == 1
+    assert client.get("/api/stats").json()["by_share"] == {"unshared": 3, "shared": 1, "invalid": 0}
+    m = client.get("/api/meta").json()
+    assert m["limits"]["share_batch"] == 100 and m["share_labels"]["shared"] == "已分享"
+
+    # 刷新状态：只更新本工具创建的分享
+    fake.remote = [{"share_code": "code1", "share_state": 1, "share_state_text": "正常", "receive_code": "1a2b",
+                    "share_url": "https://115cdn.com/s/code1"},
+                   {"share_code": "personal", "share_state": 1, "share_state_text": "正常"}]
+    r = client.post("/api/shares/refresh").json()
+    assert (r["total"], r["updated"], r["missing"]) == (2, 1, 0)
+    assert r["shares"]["items"][0]["share_state"] == 1 and r["shares"]["count"] == 1
+    assert client.get("/api/torrents", params={"share": "shared"}).json()["total"] == 1
+    # 提交文本（SaveAnna 批量上传用）：链接 + 提取码 + 种子清单（用 115 上实际的文件夹名）
+    r = client.get("/api/shares/text")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/plain")
+    assert r.text == ("分享 1\n链接：https://115cdn.com/s/code1?password=1a2b\n提取码：1a2b\n"
+                      "包含 1 个种子（info_hash  种子文件夹名）：\n" f"{ids[1]}  folder\n")
+    assert client.get("/api/shares/code1/text").text == r.text
+    r = client.get("/api/shares/text", params={"download": True})
+    assert "attachment" in r.headers["content-disposition"] and "saveanna-shares-" in r.headers["content-disposition"]
+
+
+def test_share_validation(client, monkeypatch):
+    fake = client.fake
+    assert client.post("/api/share/preview", json={"wp_path_id": ""}).status_code == 400
+    assert client.post("/api/share", json={"wp_path_id": "abc"}).status_code == 400
+    assert client.post("/api/share", json={"wp_path_id": "100", "receive_code": "!!"}).status_code == 400
+    assert client.post("/api/share", json={"wp_path_id": "100", "receive_code": "12345"}).status_code == 400
+    assert client.get("/api/shares/x-y/torrents").status_code == 400
+    assert not fake.calls
+    # 环境变量固定了保存目录时，一律用它
+    monkeypatch.setattr(config, "WP_PATH_ID", "777")
+    client.post("/api/share/preview", json={"wp_path_id": "100", "per_share": 100})
+    assert ("list_entries", "777", 0) in fake.calls

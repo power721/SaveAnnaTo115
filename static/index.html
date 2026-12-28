@@ -59,6 +59,7 @@
     <label>健康度 <select id="f-danger"></select></label>
     <label>来源 <select id="f-source"></select></label>
     <label>115 状态 <select id="f-status"></select></label>
+    <label title="按 115 分享状态筛选">分享 <select id="f-share"></select></label>
     <label class="chk"><input type="checkbox" id="f-unsaved"> 只看未保存</label>
     <input id="f-q" type="search" placeholder="搜索名称 / 哈希">
     <label>排序 <select id="f-sort">
@@ -71,6 +72,8 @@
     </select></label>
     <span class="spacer"></span>
     <button id="btn-claim" class="btn claim" title="导出 115 已 100% 下载完成的种子的磁力链接，用于 SaveAnna 批量认领">认领用磁力</button>
+    <button id="btn-share" class="btn share" title="把保存目录里 115 已 100% 下载完成、尚未分享的种子按批创建 115 分享链接（长期有效），并记录每个种子的分享状态">创建分享</button>
+    <button id="btn-shares" class="btn" title="查看本工具创建的全部分享链接，刷新分享状态">分享链接</button>
     <button id="btn-export" class="btn">导出 JSON</button>
     <button id="btn-export-sel" class="btn" disabled>导出选中</button>
   </div>
@@ -104,6 +107,7 @@
         <th>115 状态</th>
         <th class="num">115 大小</th>
         <th>添加时间</th>
+        <th>分享</th>
         <th></th>
       </tr>
     </thead>
@@ -150,6 +154,47 @@
   <div class="actions">
     <button id="claim-close" class="btn">关闭</button>
     <button id="claim-download" class="btn">下载 .txt</button>
+  </div>
+</dialog>
+
+<dialog id="share-dialog" class="wide">
+  <h2>创建 115 分享</h2>
+  <div id="share-summary"><p class="info">正在检查分享目录与 115 任务列表…</p></div>
+  <div class="row" id="share-options" hidden>
+    <label title="分享链接的提取码（4 位字母或数字）；留空则沿用 115 自动生成的">提取码
+      <input id="share-code" maxlength="4" placeholder="自动" autocomplete="off">
+    </label>
+    <label title="每个分享放多少个种子。115 限制单个分享的文件总数，一个种子最多 1000 个文件">每批
+      <input id="share-batch" type="number" min="1" max="100" step="1"> 个种子
+    </label>
+  </div>
+  <div id="share-progress" hidden>
+    <div class="progress"><div id="share-progress-fill"></div></div>
+    <pre id="share-log"></pre>
+  </div>
+  <div class="actions">
+    <button id="share-cancel" class="btn">取消</button>
+    <button id="share-ok" class="btn primary" disabled>确认分享</button>
+  </div>
+</dialog>
+
+<dialog id="shares-dialog" class="wide">
+  <h2>分享链接</h2>
+  <p class="info">
+    提交给 SaveAnna「批量上传」时，用「复制提交内容」：每个分享一段，含链接、提取码和它包含的种子清单（info_hash + 115 上的种子文件夹名）。
+    本工具只创建分享链接，不会移动或重命名任何文件夹、文件。
+  </p>
+  <div class="row">
+    <span class="info" id="shares-info"></span>
+    <span class="spacer"></span>
+    <button id="shares-refresh" class="btn small" title="从 115 的分享列表刷新状态（处理中 / 正常 / 违规 / 已取消 / 已过期）">刷新状态</button>
+    <button id="shares-copy" class="btn small" title="每行一个「链接?password=提取码」，只复制有效分享的链接">复制全部链接</button>
+    <button id="shares-submit" class="btn small" title="复制全部有效分享的提交文本：链接、提取码、包含的种子清单">复制提交内容</button>
+    <button id="shares-download" class="btn small" title="把提交文本存成 .txt">下载 .txt</button>
+  </div>
+  <ul class="share-list" id="shares-list"></ul>
+  <div class="actions">
+    <button id="shares-close" class="btn">关闭</button>
   </div>
 </dialog>
 

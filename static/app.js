@@ -30,22 +30,28 @@
     tableSize: num(LS.get('table_size', 100)) || 100,
     wpPathId: LS.get('wp_path_id', ''),
     wpPathName: LS.get('wp_path_name', ''),
+    shareCode: LS.get('share_code', null),  // null = 还没存过（用环境变量默认值）；'' = 用户故意留空
+    shareBatch: clamp(num(LS.get('share_batch', 100)), 1, 100),
     save() {
       LS.set('page_size', this.pageSize); LS.set('max_pages', this.maxPages); LS.set('auto', this.auto ? '1' : '0');
       LS.set('full_sync', this.fullSync ? '1' : '0');
       LS.set('table_size', this.tableSize); LS.set('wp_path_id', this.wpPathId); LS.set('wp_path_name', this.wpPathName);
+      if (this.shareCode !== null) LS.set('share_code', this.shareCode);
+      LS.set('share_batch', this.shareBatch);
     },
   };
+  function clamp(v, lo, hi) { v = num(v); return v ? Math.min(hi, Math.max(lo, v)) : lo; }
   const clampNum = (v, lo, hi, dflt) => { v = Math.round(num(v)); return v ? Math.min(hi, Math.max(lo, v)) : dflt; };
 
   // 筛选条件
-  const F = { danger: '', domains: new Set(), source: '', status: '', unsaved: false, q: '', sort: 'default' };
+  const F = { danger: '', domains: new Set(), source: '', status: '', share: '', unsaved: false, q: '', sort: 'default' };
   function filterQS() {
     const p = new URLSearchParams();
     if (F.danger) p.set('danger', F.danger);
     F.domains.forEach((d) => p.append('domain', d));
     if (F.source) p.set('source', F.source);
     if (F.status) p.set('status', F.status);
+    if (F.share) p.set('share', F.share);
     if (F.unsaved) p.set('unsaved', 'true');
     if (F.q) p.set('q', F.q);
     if (F.sort !== 'default') p.set('sort', F.sort);
@@ -108,6 +114,7 @@
     fillSelect($('#f-source'), m.sources.map((s) => ({ value: s.id, label: s.zh || s.en || s.id })));
     fillSelect($('#f-status'), m.status_order.map((k) => ({ value: k, label: m.status_labels[k] })),
       [{ value: 'active', label: '进行中（等待 / 下载中 / 暂停）' }, { value: 'claimable', label: '已完成且 100%（可认领）' }]);
+    fillSelect($('#f-share'), (m.share_order || []).map((k) => ({ value: k, label: m.share_labels[k] })));
     renderDomainChips();
     renderSaveDir();
     render115Info();
@@ -159,6 +166,10 @@
       add(`<b>${s.by_status[k] || 0}</b> ${esc(L[k])}`, 'st-' + k, title, () => pickStatus(k));
       if (k === 'finished') add(`<b>${s.claimable || 0}</b> 可认领`, 'st-finished', '115 已完成且进度 100% 的种子，可到 SaveAnna 批量认领（点击筛选）', () => pickStatus('claimable'));
     });
+    const byShare = s.by_share || {};
+    const pickShare = (k) => { F.share = k; $('#f-share').value = k; reload(); };
+    add(`<b>${byShare.shared || 0}</b> 已分享`, 'st-finished', '已创建 115 分享链接的种子（点击筛选）', () => pickShare('shared'));
+    if (byShare.invalid) add(`<b>${byShare.invalid}</b> 分享失效`, 'warn', '所在分享已被取消 / 违规 / 过期，下次「创建分享」时会重新分享（点击筛选）', () => pickShare('invalid'));
     add(`<b>${s.total}</b> 合计`, 'muted');
   }
   function renderDomainChips() {
@@ -209,10 +220,21 @@
     if (item.submitted) parts.push(`网盘 ${item.submission_count}`);
     return parts.length ? `<span class="ok">${parts.join(' · ')}</span>` : '<span class="warn">未保存</span>';
   }
+  // 分享列：未分享 / 链接徽标（点击复制「链接?password=提取码」）/ 已失效
+  function shareCell(item) {
+    const s = item.share;
+    if (!s) return '<span class="dim" title="尚未创建分享">–</span>';
+    if (item.share_group === 'invalid') {
+      return `<span class="badge sh-invalid" title="分享已失效（${esc(s.state_text || '已取消 / 违规 / 过期')}），下次「创建分享」时会重新分享">已失效</span>`;
+    }
+    const code = s.receive_code ? ` · 提取码 ${esc(s.receive_code)}` : '';
+    return `<button class="sharelink" data-link="${esc(s.link)}" title="点击复制分享链接${code}">${esc(s.url.replace(/^https?:\/\//, ''))}</button>`
+      + (s.state === 0 ? '<div class="warn" title="115 审核中，审核通过后链接可访问">审核中</div>' : '');
+  }
   function renderRows() {
     const tb = $('#rows');
     if (!state.items.length) {
-      tb.innerHTML = `<tr><td colspan="12" class="empty">${state.meta.torrents_count ? '没有符合筛选条件的种子' : '种子库为空，请先「同步种子数据」'}</td></tr>`;
+      tb.innerHTML = `<tr><td colspan="13" class="empty">${state.meta.torrents_count ? '没有符合筛选条件的种子' : '种子库为空，请先「同步种子数据」'}</td></tr>`;
     } else {
       tb.innerHTML = state.items.map((it) => {
         const sel = state.selection.has(it.btih);
@@ -228,6 +250,7 @@
           <td class="stcell">${statusBadge(it)}</td>
           <td class="num">${it.task ? fmtBytes(it.task.size) : '–'}</td>
           <td class="time" title="${esc(it.task ? fmtTime(it.task.add_time) : '')}">${it.task ? ago(it.task.add_time) : '–'}</td>
+          <td class="shcell">${shareCell(it)}</td>
           <td><button class="btn tiny copy" data-magnet="${esc(it.magnet)}">复制磁力</button></td>
         </tr>`;
       }).join('');
@@ -489,6 +512,164 @@
     downloadBlob(blob, `saveanna-claim-${stamp()}.txt`);
   }
 
+  // ---------- 115 分享 ----------
+  // 把保存目录里 115 已 100% 下载完成、尚未分享的种子按批创建分享链接；每个种子的分享状态记在库里
+  const share = { total: 0, done: 0, items: [] };
+  const shareBatchSize = () => clampNum($('#share-batch').value, ...state.meta.limits.share_batch_range, state.meta.limits.share_batch);
+  function copyText(text, msg) {
+    navigator.clipboard.writeText(text).then(() => toast(msg, 'ok', 3000)).catch(() => toast('复制失败', 'error'));
+  }
+  async function openShareDialog() {
+    if (state.busy) return;
+    if (!saveDirId()) { toast('请先选择保存目录', 'warn'); openDirDialog(); return; }
+    $('#share-summary').innerHTML = '<p class="info">正在检查分享目录与 115 任务列表…</p>';
+    $('#share-options').hidden = true; $('#share-progress').hidden = true;
+    $('#share-log').textContent = ''; $('#share-progress-fill').style.width = '0';
+    $('#share-ok').hidden = false; $('#share-ok').disabled = true; $('#share-cancel').textContent = '取消';
+    // 提取码：上次用过的 > 环境变量默认值；留空 = 沿用 115 自动生成的
+    $('#share-code').value = S.shareCode !== null ? S.shareCode : (state.meta.defaults.share_code || '');
+    $('#share-batch').value = S.shareBatch;
+    $('#share-dialog').showModal();
+    await loadSharePreview();
+  }
+  async function loadSharePreview() {
+    const per = shareBatchSize();
+    try {
+      const pv = await postJSON('/api/share/preview', { wp_path_id: saveDirId(), per_share: per });
+      share.preview = pv;
+      const X = state.meta.excluded_labels || {};
+      const ex = Object.entries(pv.excluded || {}).filter(([, v]) => v).map(([k, v]) => `${X[k] || k} ${v}`).join('、') || '无';
+      const sizes = pv.batches || [];
+      const desc = sizes.length ? `${sizes.length} 个分享（${sizes.slice(0, 10).join(' + ')}${sizes.length > 10 ? ' + …' : ''}）` : '0 个分享';
+      $('#share-summary').innerHTML = `
+        <ul class="kv">
+          <li><b>分享目录</b> ${esc(saveDirName())}，共 ${pv.dir_count} 项</li>
+          <li><b>可分享</b> ${pv.total} 个种子（115 已完成且 100%，尚未分享）→ ${esc(desc)}</li>
+          <li><b>不分享</b> ${esc(ex)}</li>
+          ${pv.elsewhere ? `<li><b>注意</b>另有 ${pv.elsewhere} 个已完成 100% 的种子不在分享目录里，先把它们移过来再分享</li>` : ''}
+        </ul>
+        <p class="info">分享为长期有效，每个最多 ${per} 个种子；新建后 115 会先审核（「处理中」），状态可在「分享链接」里刷新。</p>`;
+      $('#share-options').hidden = false;
+      $('#share-ok').disabled = !pv.total;
+    } catch (e) {
+      $('#share-summary').innerHTML = `<p class="warn">预演失败：${esc(e.message)}</p>`;
+    }
+  }
+  async function runShare() {
+    const code = $('#share-code').value.trim(), per = shareBatchSize();
+    if (code && !/^[A-Za-z0-9]{4}$/.test(code)) { toast('提取码需为 4 位字母或数字', 'warn'); return; }
+    S.shareCode = code; S.shareBatch = per; S.save();
+    $('#share-ok').hidden = true; $('#share-cancel').textContent = '后台继续'; $('#share-options').hidden = true;
+    $('#share-progress').hidden = false;
+    state.busy = true; updateSelInfo();
+    const log = $('#share-log');
+    try {
+      const r = await api('/api/share', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ wp_path_id: saveDirId(), receive_code: code, per_share: per }) });
+      const reader = r.body.getReader(); const dec = new TextDecoder(); let buf = '';
+      while (true) {
+        const { value, done } = await reader.read(); if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let i;
+        while ((i = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+          if (line) handleShareEvent(JSON.parse(line), log);
+        }
+      }
+    } catch (e) { log.textContent += `\n出错：${e.message}`; toast(e.message, 'error', 10000); }
+    finally {
+      state.busy = false; updateSelInfo(); $('#share-cancel').textContent = '关闭';
+      loadMeta().then(() => Promise.all([loadStats(), loadList(), loadAccount(true)])).catch(() => {});
+    }
+  }
+  function handleShareEvent(ev, log) {
+    if (ev.type === 'progress') {
+      log.textContent += ev.message + '\n';
+    } else if (ev.type === 'start') {
+      share.total = ev.total; share.done = 0;
+      log.textContent += `开始：${ev.total} 个种子，${ev.shares} 个分享\n`;
+    } else if (ev.type === 'step') {
+      if (ev.ok) {
+        share.done += ev.count;
+        log.textContent += `✓ ${ev.count} 个种子 → ${ev.link}${ev.receive_code ? `  提取码 ${ev.receive_code}` : ''}${ev.state_text ? `（${ev.state_text}）` : ''}\n`;
+      } else log.textContent += `✗ ${ev.count} 个种子 → 失败：${ev.message}\n`;
+      $('#share-progress-fill').style.width = Math.round(share.done / Math.max(1, share.total) * 100) + '%';
+      log.scrollTop = log.scrollHeight;
+    } else if (ev.type === 'done') {
+      const s = ev.summary;
+      log.textContent += `\n完成：创建 ${s.created} 个分享，覆盖 ${s.shared} 个种子，失败 ${s.failed} 个\n`;
+      (ev.errors || []).forEach((e) => { log.textContent += `  ✗ ${e}\n`; });
+      if ((ev.shares || []).length) log.textContent += '\n分享链接（提交给 SaveAnna 时，到「分享链接」里点「复制提交内容」，会带上每个分享包含的种子清单）：\n' + ev.shares.map((x) => x.link).join('\n') + '\n';
+      $('#share-progress-fill').style.width = '100%';
+      toast(`完成：创建 ${s.created} 个分享，覆盖 ${s.shared} 个种子，失败 ${s.failed} 个`, s.failed ? 'warn' : 'ok', 8000);
+    } else if (ev.type === 'error') {
+      log.textContent += `\n中止：${ev.message}\n`;
+      toast(ev.message, 'error', 10000);
+    }
+  }
+  async function openSharesDialog() {
+    $('#shares-dialog').showModal();
+    await loadShares(true);
+  }
+  async function loadShares(refresh = false) {
+    const info = $('#shares-info'), ul = $('#shares-list');
+    info.textContent = refresh ? '正在从 115 刷新分享状态…' : '加载中…';
+    try {
+      const d = refresh ? await postJSON('/api/shares/refresh', {}) : await getJSON('/api/shares');
+      const list = d.items ? d : d.shares;  // 刷新接口把列表放在 shares 字段里
+      share.items = list.items || [];
+      renderShares();
+      info.textContent = refresh
+        ? `已从 115 刷新（${fmtTime(Date.now() / 1000)}）：115 上共 ${d.total} 个分享，其中本工具创建 ${list.count} 个${d.missing ? `，${d.missing} 个在 115 上已找不到` : ''}`
+        : `本工具创建的分享 ${list.count} 个`;
+    } catch (e) {
+      info.textContent = '加载失败：' + e.message;
+      if (share.items.length) renderShares();
+    }
+  }
+  function renderShares() {
+    const ul = $('#shares-list'), items = share.items;
+    if (!items.length) {
+      ul.innerHTML = '<li class="empty">还没有创建分享。点「创建分享」把已 100% 下载完成的种子分批分享。</li>';
+    } else {
+      const st = (s) => s.share_group === 'invalid' ? 'sh-invalid' : (s.share_state === 0 ? 'st-waiting' : 'st-finished');
+      ul.innerHTML = items.map((s) => `
+        <li class="share-item${s.active ? '' : ' invalid'}" data-code="${esc(s.share_code)}">
+          <div class="share-head">
+            <button class="sharelink" data-link="${esc(s.link)}" title="点击复制分享链接">${esc(s.share_url.replace(/^https?:\/\//, ''))}</button>
+            <span class="h">提取码 ${esc(s.receive_code || '无')}</span>
+            <span class="badge ${st(s)}">${esc(s.share_state_text || (state.meta.share_labels || {})[s.share_group] || '')}</span>
+            <span class="info">${s.torrent_count} 个种子 · ${fmtBytes(s.file_size)} · ${fmtTime(s.created_at)}</span>
+            <span class="spacer"></span>
+            ${s.active ? `<button class="btn tiny" data-copytext="${esc(s.share_code)}" title="复制这个分享的提交文本：链接、提取码、包含的种子清单">复制清单</button>` : ''}
+            <button class="btn tiny" data-toggle="${esc(s.share_code)}">查看种子</button>
+          </div>
+          <ul class="share-torrents" hidden></ul>
+        </li>`).join('');
+    }
+    const active = items.filter((s) => s.active).length;
+    $('#shares-copy').disabled = !active; $('#shares-submit').disabled = !active; $('#shares-download').disabled = !active;
+  }
+  // 提交文本（给 SaveAnna「批量上传」）由后端生成：链接、提取码、包含的种子清单
+  async function copyShareText(code) {
+    try {
+      const r = await api(code ? `/api/shares/${encodeURIComponent(code)}/text` : '/api/shares/text');
+      copyText(await r.text(), code ? '已复制这个分享的提交文本（链接 + 提取码 + 种子清单）' : '已复制全部分享的提交文本（链接 + 提取码 + 种子清单）');
+    } catch (e) { toast(e.message, 'error'); }
+  }
+  async function toggleShareTorrents(code, box) {
+    if (!box.hidden) { box.hidden = true; return; }
+    if (!box.children.length) {
+      box.innerHTML = '<li class="empty">加载中…</li>';
+      try {
+        const d = await getJSON(`/api/shares/${encodeURIComponent(code)}/torrents`);
+        box.innerHTML = d.items.length ? d.items.map((it) => `<li><span class="h">${esc(it.btih.slice(0, 12))}</span><span class="tn" title="${esc(it.btih)}">${esc(it.name)}</span><span class="info">${it.size_gb != null ? fmtGB(num(it.size_gb)) : ''}</span></li>`).join('')
+          : '<li class="empty">没有记录</li>';
+      } catch (e) { box.innerHTML = `<li class="empty">加载失败：${esc(e.message)}</li>`; }
+    }
+    box.hidden = false;
+  }
+
   // ---------- 事件绑定 ----------
   function bindUI() {
     // 设置项
@@ -515,6 +696,7 @@
     $('#f-danger').onchange = (e) => { F.danger = e.target.value; reload(); };
     $('#f-source').onchange = (e) => { F.source = e.target.value; reload(); };
     $('#f-status').onchange = (e) => { F.status = e.target.value; reload(); };
+    $('#f-share').onchange = (e) => { F.share = e.target.value; reload(); };
     $('#f-unsaved').onchange = (e) => { F.unsaved = e.target.checked; reload(); };
     $('#f-sort').onchange = (e) => { F.sort = e.target.value; reload(); };
     let qTimer;
@@ -538,6 +720,11 @@
       const btn = e.target.closest('button.copy'); if (!btn) return;
       navigator.clipboard.writeText(btn.dataset.magnet).then(() => toast('磁力链接已复制', 'ok', 2000)).catch(() => toast('复制失败', 'error'));
     };
+    // 分享链接徽标（表格里和分享列表里都有）：点击复制
+    document.addEventListener('click', (e) => {
+      const b = e.target.closest('button.sharelink'); if (!b) return;
+      copyText(b.dataset.link, '分享链接已复制（含提取码）');
+    });
     $('#btn-select-all').onclick = async () => {
       try {
         const d = await getJSON('/api/torrents/ids?' + filterQS());
@@ -576,6 +763,36 @@
     $('#dir-filter').oninput = () => renderDirList();
     $('#dir-cancel').onclick = () => $('#dir-dialog').close();
     $('#dir-pick').onclick = pickDir;
+    // 创建分享对话框
+    $('#btn-share').onclick = openShareDialog;
+    $('#btn-shares').onclick = openSharesDialog;
+    let batchTimer;
+    // 改每批数量后重新预演（提取码不影响预演）
+    $('#share-batch').oninput = () => { clearTimeout(batchTimer); batchTimer = setTimeout(() => { if (!state.busy) loadSharePreview(); }, 400); };
+    $('#share-code').oninput = (e) => { S.shareCode = e.target.value.trim(); S.save(); };
+    $('#share-ok').onclick = runShare;
+    $('#share-cancel').onclick = () => $('#share-dialog').close();
+    $('#share-dialog').addEventListener('cancel', (e) => { if (state.busy) e.preventDefault(); });
+    $('#share-dialog').addEventListener('close', () => { if (!state.busy) { $('#share-ok').hidden = false; } });
+    // 分享链接对话框
+    $('#shares-refresh').onclick = () => { if (!state.busy) loadShares(true); };
+    $('#shares-copy').onclick = () => {
+      const active = share.items.filter((s) => s.active);
+      if (active.length) copyText(active.map((s) => s.link).join('\n'), `已复制 ${active.length} 条分享链接`);
+    };
+    $('#shares-submit').onclick = () => { if (!state.busy) copyShareText(''); };
+    $('#shares-download').onclick = () => {
+      const a = document.createElement('a');
+      a.href = '/api/shares/text?download=true'; a.download = `saveanna-shares-${stamp()}.txt`;
+      document.body.appendChild(a); a.click(); a.remove();
+    };
+    $('#shares-close').onclick = () => $('#shares-dialog').close();
+    $('#shares-list').onclick = (e) => {
+      const c = e.target.closest('button[data-copytext]');
+      if (c) { copyShareText(c.dataset.copytext); return; }
+      const b = e.target.closest('button[data-toggle]'); if (!b) return;
+      toggleShareTorrents(b.dataset.toggle, b.closest('.share-item').querySelector('.share-torrents'));
+    };
   }
 
   // ---------- 启动 ----------

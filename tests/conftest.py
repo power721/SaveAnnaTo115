@@ -19,13 +19,24 @@ def make_torrent(btih: str, danger="dead", name=None, domains=None, source="libg
     }
 
 
-def make_task(info_hash: str, status=2, display="finished", url=None, wp_path_id="100", add_time=1700000000) -> dict:
-    return {
+def make_task(info_hash: str, status=2, display="finished", url=None, wp_path_id="100", add_time=1700000000,
+              fid=None, percent=None) -> dict:
+    t = {
         "info_hash": info_hash, "name": f"n_{info_hash[:6]}", "status": status, "display_status": display,
         "status_text": display, "percentDone": 100 if display == "finished" else 0, "size": 1234,
         "url": url or f"magnet:?xt=urn:btih:{info_hash}", "add_time": add_time, "last_update": add_time,
         "wp_path_id": wp_path_id,
     }
+    if fid is not None:
+        t["file_id"] = t["delete_file_id"] = fid
+    if percent is not None:
+        t["percentDone"] = percent
+    return t
+
+
+def entry(cid: str, name: str = "folder") -> dict:
+    """分享目录里的一个条目（文件夹）。"""
+    return {"cid": cid, "name": name, "pid": "100", "is_dir": True}
 
 
 def hashes(n: int, prefix: str = "a") -> list[str]:
@@ -34,12 +45,20 @@ def hashes(n: int, prefix: str = "a") -> list[str]:
 
 
 class Fake115:
-    """记录调用并返回预设页面的假客户端。``fail`` 可按方法名抛异常。"""
+    """记录调用并返回预设页面的假客户端。``fail`` 可按方法名抛异常。
 
-    def __init__(self, pages: dict | None = None, fail: dict | None = None):
+    分享相关：``dir_items`` 是分享目录里的条目；``remote`` 是 115 上已有的分享列表（刷新状态用）。
+    """
+
+    def __init__(self, pages: dict | None = None, fail: dict | None = None, dir_items: list | None = None,
+                 remote: list | None = None):
         self.pages = pages or {}
         self.fail = fail or {}
         self.calls: list[tuple] = []
+        self.dir_items = dir_items or []
+        self.remote = remote or []
+        self.sent: list[list[str]] = []      # 每次 share_send 的 file_ids
+        self.codes: dict[str, str] = {}      # share_code → updateshare 设置的提取码
 
     def _maybe(self, name):
         if name in self.fail:
@@ -83,6 +102,42 @@ class Fake115:
         self._maybe("storage_info")
         return {"1": {"total": 1000, "size_used": 250, "size_remain": 750}, "4": {"total": 1000, "used": 0}}
 
+    # ---- 分享 ----
+    def list_entries(self, cid=0, offset=0, limit=1150):
+        self.calls.append(("list_entries", str(cid), offset))
+        self._maybe("list_entries")
+        return {"cid": str(cid), "count": len(self.dir_items), "offset": offset, "limit": limit,
+                "path": [], "items": self.dir_items[offset:offset + limit]}
+
+    def share_send(self, file_ids):
+        self.calls.append(("share_send", list(file_ids)))
+        self._maybe("share_send")
+        self.sent.append([str(f) for f in file_ids])
+        code = f"code{len(self.sent)}"
+        return {"share_code": code, "share_url": f"https://115cdn.com/s/{code}", "receive_code": "sys0",
+                "share_state": 0, "share_title": "等个文件(夹)"}
+
+    def share_update(self, share_code, receive_code="", share_duration=-1):
+        self.calls.append(("share_update", share_code, receive_code, share_duration))
+        self._maybe("share_update")
+        if receive_code:
+            self.codes[share_code] = receive_code
+        return {"share_code": share_code}
+
+    def share_info(self, share_code):
+        self.calls.append(("share_info", share_code))
+        self._maybe("share_info")
+        return {"share_code": share_code, "share_url": f"https://115cdn.com/s/{share_code}",
+                "receive_code": self.codes.get(share_code, "sys0"), "share_duration": -1, "share_ex_time": -1,
+                "share_state": 0, "share_state_text": "处理中", "share_title": "", "folder_count": 0,
+                "file_size": 0, "create_time": 1700000000}
+
+    def share_list(self, offset=0, limit=100):
+        self.calls.append(("share_list", offset))
+        self._maybe("share_list")
+        return {"count": len(self.remote), "offset": offset, "limit": limit,
+                "items": self.remote[offset:offset + limit]}
+
 
 @pytest.fixture
 def conn(tmp_path) -> sqlite3.Connection:
@@ -109,4 +164,4 @@ def write_cookie(tmp_path, text: str = "UID=123_abc; CID=c1; SEID=s1; KID=k1"):
     return p
 
 
-__all__ = ["make_torrent", "make_task", "hashes", "Fake115", "write_cookie", "client115", "config", "db"]
+__all__ = ["make_torrent", "make_task", "hashes", "entry", "Fake115", "write_cookie", "client115", "config", "db"]

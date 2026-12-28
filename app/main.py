@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 from collections.abc import Iterator
@@ -15,7 +16,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import client115, config, db, queries, saveanna, services
-from .schemas import ExportSelectedRequest, PreviewRequest, SubmitRequest
+from .schemas import ExportSelectedRequest, PreviewRequest, SharePreviewRequest, ShareRequest, SubmitRequest
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 _client: client115.Client115 | None = None
@@ -81,37 +82,37 @@ def get_stats() -> dict:
 
 
 def _query(danger: str | None, domain: list[str], source: str | None, status: str | None,
-           unsaved: bool, q: str | None, sort: str, page: int, page_size: int) -> queries.TorrentQuery:
+           unsaved: bool, share: str | None, q: str | None, sort: str, page: int, page_size: int) -> queries.TorrentQuery:
     domains = [d.strip() for item in domain for d in item.split(",") if d.strip()]
     return queries.TorrentQuery(danger=danger or None, domains=domains, source=source or None,
-                                status=status or None, unsaved=unsaved, q=q, sort=sort or "default",
-                                page=max(1, page), page_size=page_size)
+                                status=status or None, unsaved=unsaved, share=share or None, q=q,
+                                sort=sort or "default", page=max(1, page), page_size=page_size)
 
 
 @app.get("/api/torrents")
 def get_torrents(danger: str | None = None, domain: list[str] = Query(default=[]),
                  source: str | None = None, status: str | None = None, unsaved: bool = False,
-                 q: str | None = None, sort: str = "default", page: int = 1,
+                 share: str | None = None, q: str | None = None, sort: str = "default", page: int = 1,
                  page_size: int = 100) -> dict:
     with closing(db.connect()) as conn:
-        return queries.list_torrents(conn, _query(danger, domain, source, status, unsaved, q, sort, page, page_size))
+        return queries.list_torrents(conn, _query(danger, domain, source, status, unsaved, share, q, sort, page, page_size))
 
 
 @app.get("/api/torrents/ids")
 def get_torrent_ids(danger: str | None = None, domain: list[str] = Query(default=[]),
                     source: str | None = None, status: str | None = None, unsaved: bool = False,
-                    q: str | None = None, sort: str = "default") -> dict:
+                    share: str | None = None, q: str | None = None, sort: str = "default") -> dict:
     with closing(db.connect()) as conn:
-        ids = queries.torrent_ids(conn, _query(danger, domain, source, status, unsaved, q, sort, 1, 1))
+        ids = queries.torrent_ids(conn, _query(danger, domain, source, status, unsaved, share, q, sort, 1, 1))
     return {"count": len(ids), "ids": ids}
 
 
 @app.get("/api/export")
 def export_filtered(danger: str | None = None, domain: list[str] = Query(default=[]),
                     source: str | None = None, status: str | None = None, unsaved: bool = False,
-                    q: str | None = None, sort: str = "default") -> StreamingResponse:
+                    share: str | None = None, q: str | None = None, sort: str = "default") -> StreamingResponse:
     with closing(db.connect()) as conn:
-        data = queries.export_torrents(conn, _query(danger, domain, source, status, unsaved, q, sort, 1, 1))
+        data = queries.export_torrents(conn, _query(danger, domain, source, status, unsaved, share, q, sort, 1, 1))
     return _download(data)
 
 
@@ -204,3 +205,94 @@ def get_logs(limit: int = 200, run_id: str | None = None) -> dict:
         else:
             rows = conn.execute("SELECT * FROM action_logs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
     return {"count": len(rows), "items": [dict(r) for r in rows]}
+
+
+# ---- 链接分享 ----------------------------------------------------------------
+
+def _share_dir(requested: str) -> str:
+    """分享目录：环境变量固定了保存目录时一律用它，否则用页面传来的保存目录。"""
+    cid = (config.WP_PATH_ID or requested or "").strip()
+    if not cid.isdigit():
+        raise HTTPException(400, "请先选择保存目录（分享目录）")
+    return cid
+
+
+@app.post("/api/share/preview")
+def preview_share(req: SharePreviewRequest) -> dict:
+    """预演（只读）：可分享的种子数、将创建的分享及每个的种子数、被排除的条目。"""
+    cid = _share_dir(req.wp_path_id)  # 参数问题直接 400，不走后面的异常映射
+    try:
+        with closing(db.connect()) as conn:
+            return services.share_preview(conn, get_client(), cid, req.per_share)
+    except Exception as e:  # noqa: BLE001
+        raise _http_error(e) from e
+
+
+@app.post("/api/share")
+def share(req: ShareRequest) -> StreamingResponse:
+    cid = _share_dir(req.wp_path_id)
+    code = req.receive_code.strip()
+    if code and not (len(code) == 4 and code.isalnum()):
+        raise HTTPException(400, "提取码需为 4 位字母或数字（留空则沿用 115 自动生成的）")
+
+    def gen() -> Iterator[str]:
+        with closing(db.connect()) as conn:
+            try:
+                for event in services.share_stream(conn, get_client(), cid, code, req.per_share):
+                    yield json.dumps(event, ensure_ascii=False) + "\n"
+            except Exception as e:  # noqa: BLE001
+                yield json.dumps({"type": "error", "message": str(e)}, ensure_ascii=False) + "\n"
+
+    return StreamingResponse(gen(), media_type="application/x-ndjson",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.get("/api/shares")
+def get_shares() -> dict:
+    with closing(db.connect()) as conn:
+        return queries.list_shares(conn)
+
+
+@app.post("/api/shares/refresh")
+def refresh_shares() -> dict:
+    """从 115 的分享列表刷新本工具创建的分享的状态（只读 115）。"""
+    try:
+        with closing(db.connect()) as conn:
+            result = services.refresh_shares(conn, get_client())
+            return {**result, "shares": queries.list_shares(conn)}
+    except Exception as e:  # noqa: BLE001
+        raise _http_error(e) from e
+
+
+@app.get("/api/shares/{share_code}/torrents")
+def get_share_torrents(share_code: str) -> dict:
+    if not re.fullmatch(r"[A-Za-z0-9]+", share_code):
+        raise HTTPException(400, "分享码无效")
+    with closing(db.connect()) as conn:
+        return queries.share_torrents(conn, share_code)
+
+
+def _plain(body: str, filename: str | None = None) -> StreamingResponse:
+    """纯文本响应；给了文件名则作为附件下载。"""
+    def gen() -> Iterator[bytes]:
+        yield body.encode("utf-8")
+    headers = {"Content-Disposition": f'attachment; filename="{filename}"'} if filename else {}
+    return StreamingResponse(gen(), media_type="text/plain; charset=utf-8", headers=headers)
+
+
+@app.get("/api/shares/text")
+def get_shares_text(download: bool = False) -> StreamingResponse:
+    """全部有效分享的提交文本（SaveAnna「批量上传」用）：链接、提取码、包含的种子清单。"""
+    with closing(db.connect()) as conn:
+        body = queries.share_text(conn)
+    return _plain(body, f"saveanna-shares-{time.strftime('%Y%m%d-%H%M%S')}.txt" if download else None)
+
+
+@app.get("/api/shares/{share_code}/text")
+def get_share_text(share_code: str) -> StreamingResponse:
+    """单个分享的提交文本。"""
+    if not re.fullmatch(r"[A-Za-z0-9]+", share_code):
+        raise HTTPException(400, "分享码无效")
+    with closing(db.connect()) as conn:
+        body = queries.share_text(conn, share_code)
+    return _plain(body)

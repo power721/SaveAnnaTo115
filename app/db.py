@@ -63,6 +63,31 @@ CREATE TABLE IF NOT EXISTS action_logs (
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_action_logs_run ON action_logs(run_id);
+
+CREATE TABLE IF NOT EXISTS shares (
+    share_code       TEXT PRIMARY KEY,       -- 115 分享码
+    share_url        TEXT NOT NULL DEFAULT '',
+    receive_code     TEXT NOT NULL DEFAULT '', -- 提取码
+    share_duration   INTEGER NOT NULL DEFAULT 0,  -- 115 原始值，-1 = 长期
+    share_ex_time    INTEGER NOT NULL DEFAULT 0,  -- -1 = 永不过期，其余为到期时间戳
+    share_state      INTEGER NOT NULL DEFAULT 0,  -- 115 原始值：0 处理中 / 1 正常 / 4 已取消 / 6 违规 / 7 已过期
+    share_state_text TEXT NOT NULL DEFAULT '',
+    share_title      TEXT NOT NULL DEFAULT '',
+    folder_count     INTEGER NOT NULL DEFAULT 0,
+    file_size        INTEGER NOT NULL DEFAULT 0,  -- 字节
+    wp_path_id       TEXT NOT NULL DEFAULT '',     -- 分享所在目录
+    created_at       INTEGER NOT NULL,
+    checked_at       INTEGER NOT NULL DEFAULT 0    -- 最近一次从 115 刷新状态的时间
+);
+-- 每个种子当前所属的分享（重新分享时覆盖）。独立成表，避免被种子表的整表替换冲掉
+CREATE TABLE IF NOT EXISTS share_items (
+    btih        TEXT PRIMARY KEY,
+    share_code  TEXT NOT NULL,
+    cid         TEXT NOT NULL,                    -- 115 文件 / 目录 id
+    name        TEXT NOT NULL DEFAULT '',
+    shared_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_share_items_code ON share_items(share_code);
 """
 
 
@@ -191,3 +216,51 @@ def add_logs(conn: sqlite3.Connection, rows: Iterable[tuple]) -> None:
     """rows: (run_id, kind, step, info_hash, ok, message, created_at)"""
     with conn:
         conn.executemany("INSERT INTO action_logs (run_id, kind, step, info_hash, ok, message, created_at) VALUES (?,?,?,?,?,?,?)", rows)
+
+
+# ---- 链接分享 ------------------------------------------------------------------
+
+SHARE_COLUMNS = ("share_code", "share_url", "receive_code", "share_duration", "share_ex_time", "share_state",
+                 "share_state_text", "share_title", "folder_count", "file_size")
+_SHARE_INT = {"share_duration", "share_ex_time", "share_state", "folder_count", "file_size"}
+
+
+def upsert_shares(conn: sqlite3.Connection, shares: Iterable[dict], created_at: int | None = None,
+                  checked_at: int | None = None) -> int:
+    """写入 / 更新分享记录。新建的补 created_at；刷新状态时补 checked_at。"""
+    rows = []
+    for s in shares:
+        r = {k: (int(s.get(k) or 0) if k in _SHARE_INT else str(s.get(k) or "")) for k in SHARE_COLUMNS}
+        r["wp_path_id"] = str(s.get("wp_path_id") or "")
+        r["created_at"] = int(s.get("created_at") or created_at or 0)
+        r["checked_at"] = int(checked_at if checked_at is not None else s.get("checked_at") or 0)
+        rows.append(r)
+    with conn:
+        conn.executemany(
+            """
+            INSERT INTO shares (share_code, share_url, receive_code, share_duration, share_ex_time, share_state,
+                                share_state_text, share_title, folder_count, file_size, wp_path_id, created_at, checked_at)
+            VALUES (:share_code, :share_url, :receive_code, :share_duration, :share_ex_time, :share_state,
+                    :share_state_text, :share_title, :folder_count, :file_size, :wp_path_id, :created_at, :checked_at)
+            ON CONFLICT(share_code) DO UPDATE SET
+                share_url=excluded.share_url, receive_code=excluded.receive_code,
+                share_duration=excluded.share_duration, share_ex_time=excluded.share_ex_time,
+                share_state=excluded.share_state, share_state_text=excluded.share_state_text,
+                share_title=excluded.share_title, folder_count=excluded.folder_count, file_size=excluded.file_size,
+                checked_at=excluded.checked_at
+            """, rows)
+    return len(rows)
+
+
+def upsert_share_items(conn: sqlite3.Connection, items: Iterable[dict], shared_at: int) -> int:
+    """记录种子所属的分享。items: {btih, share_code, cid, name}"""
+    rows = [(str(i["btih"]).lower(), str(i["share_code"]), str(i.get("cid") or ""),
+             str(i.get("name") or ""), shared_at) for i in items]
+    with conn:
+        conn.executemany(
+            """
+            INSERT INTO share_items (btih, share_code, cid, name, shared_at) VALUES (?,?,?,?,?)
+            ON CONFLICT(btih) DO UPDATE SET share_code=excluded.share_code, cid=excluded.cid,
+                                            name=excluded.name, shared_at=excluded.shared_at
+            """, rows)
+    return len(rows)
