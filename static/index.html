@@ -12,10 +12,19 @@
     <h1>SaveAnna × 115</h1>
     <span class="sub">死种 / 濒危种子 · 115 离线下载面板</span>
   </div>
-  <div class="quota" title="115 离线下载配额，每次同步 115 任务后刷新">
-    <span class="quota-label">115 离线配额</span>
-    <b id="quota-left">–</b>
-    <span class="quota-total">/ <span id="quota-total">–</span></span>
+  <div class="top-right">
+    <div class="account" id="account" title="115 账号与网盘空间（每次同步 115 后刷新，5 分钟内走缓存）">
+      <img id="acc-face" alt="" hidden referrerpolicy="no-referrer">
+      <div class="acc-text">
+        <div class="acc-name" id="acc-name">–</div>
+        <div class="acc-space"><span id="acc-space">空间 –</span><span class="space-bar"><i id="acc-space-bar"></i></span></div>
+      </div>
+    </div>
+    <div class="quota" title="115 离线下载配额，每次同步 115 任务后刷新">
+      <span class="quota-label">115 离线配额</span>
+      <b id="quota-left">–</b>
+      <span class="quota-total">/ <span id="quota-total">–</span></span>
+    </div>
   </div>
 </header>
 
@@ -30,6 +39,9 @@
     <label title="非自动模式下最多拉取的页数">最大页数 <input id="in-max-pages" type="number" min="1" max="50" step="1"></label>
     <label class="chk" title="自动模式：逐页拉取，直到某一页没有 SaveAnna 任务为止（硬上限 50 页），忽略最大页数">
       <input id="in-auto" type="checkbox"> 自动模式
+    </label>
+    <label class="chk" title="勾选后本次重新拉取全部任务，并清理 115 上已不存在的任务；只生效一次，之后恢复增量同步">
+      <input id="in-full" type="checkbox"> 全量同步
     </label>
     <span class="info" id="s115-info"></span>
   </div>

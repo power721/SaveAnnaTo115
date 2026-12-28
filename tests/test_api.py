@@ -63,13 +63,19 @@ def test_export_endpoints(client):
 def test_sync_115_endpoint(client):
     fake = client.fake
     fake.pages = {1: {"state": True, "tasks": [make_task(client.ids[0], display="downloading"), make_task("f" * 40)],
-                      "count": 5000, "page_count": 10, "quota": 947, "total": 2000}}
+                      "count": 5000, "page_count": 10, "quota": 947, "total": 2000},
+                  2: {"state": True, "tasks": [make_task("e" * 40)], "count": 5000, "page_count": 10,
+                      "quota": 947, "total": 2000}}
     r = client.post("/api/sync/115", params={"page_size": 500, "max_pages": 3, "auto": True})
     assert r.status_code == 200
     d = r.json()
     assert d["tasks_kept"] == 1 and d["stopped_by"] == "early" and d["quota"] == 947
+    assert d["mode"] == "incremental" and d["tasks_changed"] == 1
     m = client.get("/api/meta").json()
-    assert m["115"]["quota"] == 947 and m["tasks_count"] == 1
+    assert m["115"]["quota"] == 947 and m["tasks_count"] == 2
+    # 全量模式会清理已不在 115 的任务（ids[1] 没再出现）
+    r = client.post("/api/sync/115", params={"page_size": 500, "max_pages": 3, "auto": True, "full": True})
+    assert r.json()["mode"] == "full" and r.json()["tasks_removed"] == 1
 
 
 def test_folders_endpoint(client):
@@ -92,6 +98,15 @@ def test_submit_preview_and_stream(client):
     adds = [c for c in client.fake.calls if c[0] == "add_tasks"]
     assert [len(a[1]) for a in adds] == [1, 2] and all(a[2] == "359" for a in adds)
     assert client.post("/api/submit", json={"btih": []}).status_code == 422
+
+
+def test_account_endpoint(client):
+    r = client.get("/api/account")
+    assert r.status_code == 200
+    d = r.json()
+    assert d["user_name"] == "测试账号" and d["used"] == 250 and d["total"] == 1000
+    assert client.get("/api/account").json()["cached"] is True
+    assert client.get("/api/account", params={"refresh": True}).json()["cached"] is False
 
 
 def test_error_mapping(client, monkeypatch, tmp_path):

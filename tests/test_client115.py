@@ -94,6 +94,27 @@ def test_add_tasks_form(tmp_path):
     make_client(tmp_path, handler2).add_tasks(["magnet:?x"], "359", "s", 1)
 
 
+def test_user_info_and_storage_info(tmp_path):
+    def handler(request):
+        p = dict(request.url.params)
+        assert request.headers["cookie"].startswith("UID=123_abc")
+        if request.url.host == "my.115.com":
+            assert p == {"ct": "ajax", "ac": "nav"}
+            return httpx.Response(200, json={"state": True, "data": {"user_name": "甲", "user_id": 123, "face": "f", "vip": 1}})
+        assert request.url.host == "115.com" and request.url.path == "/index.php"
+        assert p == {"ct": "ajax", "ac": "get_storage_info"}
+        return httpx.Response(200, json={"1": {"total": 10, "size_used": 4, "size_remain": 6}})
+    c = make_client(tmp_path, handler)
+    assert c.user_info()["user_name"] == "甲"
+    assert c.storage_info()["1"]["total"] == 10
+
+
+def test_storage_info_rejects_bad_shape(tmp_path):
+    c = make_client(tmp_path, lambda r: httpx.Response(200, json={"foo": 1}))
+    with pytest.raises(client115.ApiError115):
+        c.storage_info()
+
+
 def test_move_files_form(tmp_path):
     def handler(request):
         assert request.method == "POST" and request.url.path == "/files/move"

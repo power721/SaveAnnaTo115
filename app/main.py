@@ -146,10 +146,10 @@ def do_sync_saveanna() -> dict:
 @app.post("/api/sync/115")
 def do_sync_115(page_size: int = Query(default=config.DEFAULT_PAGE_SIZE),
                 max_pages: int = Query(default=config.DEFAULT_MAX_PAGES),
-                auto: bool = True) -> dict:
+                auto: bool = True, full: bool = False) -> dict:
     try:
         with closing(db.connect()) as conn:
-            return services.sync_115(conn, get_client(), page_size, max_pages, auto)
+            return services.sync_115(conn, get_client(), page_size, max_pages, auto, full=full)
     except Exception as e:  # noqa: BLE001
         raise _http_error(e) from e
 
@@ -182,6 +182,14 @@ def list_folders(cid: str = "0", offset: int = 0, limit: int = 115) -> dict:
         raise HTTPException(400, "cid 必须是数字")
     try:
         return get_client().list_folders(cid, max(0, offset), config.clamp(limit, 1, 1150))
+    except Exception as e:  # noqa: BLE001
+        raise _http_error(e) from e
+
+
+@app.get("/api/account")
+def get_account(refresh: bool = False) -> dict:
+    try:
+        return services.account_info(get_client(), refresh=refresh)
     except Exception as e:  # noqa: BLE001
         raise _http_error(e) from e
 

@@ -18,6 +18,8 @@ from . import config
 CD_WEB = "https://clouddownload.115.com/web/"
 SIGN_URL = "https://115.com/"
 FILES_URL = "https://webapi.115.com/files"
+NAV_URL = "https://my.115.com/"
+INDEX_URL = "https://115.com/index.php"
 # 目录列表固定参数：nf=1 只列文件夹，stdir=1 返回面包屑 path
 FOLDER_PARAMS: dict[str, str] = {
     "aid": "1", "type": "0", "show_dir": "1", "fc_mix": "0", "natsort": "1",
@@ -197,3 +199,24 @@ class Client115:
         data: dict[str, Any] = {"pid": str(pid), "format": "json"}
         data.update({f"fid[{i}]": str(f) for i, f in enumerate(fids)})
         return self._post_form(FILES_URL + "/move", {}, data, "files/move")
+
+    # ---- 账号与空间 ----------------------------------------------------------
+    def user_info(self) -> dict:
+        """账号信息：user_name（昵称）、user_id、face（头像）、vip 等。"""
+        d = self._get(NAV_URL, {"ct": "ajax", "ac": "nav"}, "nav")
+        data = d.get("data")
+        if not isinstance(data, dict):
+            raise ApiError115("nav", "响应缺少 data")
+        return data
+
+    def storage_info(self) -> dict:
+        """网盘空间统计（字节）。键 "1" 为网盘：total / size_used / size_remain。"""
+        resp = self._http.get(INDEX_URL, params={"ct": "ajax", "ac": "get_storage_info"},
+                              headers=self._headers())
+        try:
+            body = resp.json()
+        except ValueError:
+            raise ApiError115("get_storage_info", f"HTTP {resp.status_code}，响应不是 JSON") from None
+        if resp.status_code != 200 or not isinstance(body, dict) or "1" not in body:
+            raise ApiError115("get_storage_info", f"HTTP {resp.status_code}，响应格式异常：{str(body)[:120]}")
+        return body

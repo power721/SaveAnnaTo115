@@ -51,19 +51,30 @@ def is_incomplete(display_status: str | None, percent: Any) -> bool:
 
 # ---- 115 任务同步 ---------------------------------------------------------
 
+# 进行中的状态：每次遇到都要刷新；库里的进行中任务也是增量同步"必须找到"的目标
+ACTIVE_STATUS = ("waiting", "downloading", "paused")
+
+
 def sync_115(conn: sqlite3.Connection, client: client115.Client115, page_size: int,
-             max_pages: int, auto: bool) -> dict:
+             max_pages: int, auto: bool, full: bool = False,
+             must_find: set[str] | None = None) -> dict:
     with exclusive():
-        return _sync_115(conn, client, page_size, max_pages, auto)
+        return _sync_115(conn, client, page_size, max_pages, auto, full, must_find)
 
 
 def _sync_115(conn: sqlite3.Connection, client: client115.Client115, page_size: int,
-              max_pages: int, auto: bool) -> dict:
+              max_pages: int, auto: bool, full: bool = False,
+              must_find: set[str] | None = None) -> dict:
     """逐页拉取 115 任务，只保存 info_hash 命中种子表的任务（即 SaveAnna 磁力）。
 
-    - 某一页没有任何 SaveAnna 任务时提前停止（其后都是用户的其它任务，不会入库）。
+    - 全量（库里没有任务，或 ``full=True``）：逐页拉取，某一页没有任何 SaveAnna 任务时提前停止
+      （其后都是用户的其它任务，不会入库）；若完整覆盖了 SaveAnna 区间，则删除库里已不在 115 的任务。
+    - 增量（默认）：遇到一整页"没有变化"就停。有变化 = 库里没有的（新任务）、add_time 或状态变了的
+      （重试 / 完成 / 失败）、进行中的（刷新进度）。另外 ``must_find``（刚提交 / 重试的）和库里的进行中任务
+      是必须找到的目标，没找到之前不会停。
+      之所以不能按时间水位线截断：115 列表大致按 add_time 倒序，但重试过的任务会留在原来的位置
+      （只更新 add_time），可能藏在很深的地方。
     - ``auto`` 为真时忽略 max_pages，拉到早停为止（硬上限 AUTO_MAX_PAGES）。
-    - 若本次拉取完整覆盖了 SaveAnna 区间（非因页数上限停止），则删除库里已不在 115 的任务。
     """
     page_size = config.clamp(page_size, *config.PAGE_SIZE_RANGE)
     max_pages = config.clamp(max_pages, *config.MAX_PAGES_RANGE)
@@ -71,9 +82,19 @@ def _sync_115(conn: sqlite3.Connection, client: client115.Client115, page_size: 
     hashes = db.focused_hashes(conn)
     now = int(time.time())
 
-    page, fetched, kept, pages_done = 1, 0, 0, 0
+    incremental = not full and db.tasks_count(conn) > 0
+    known: dict[str, tuple[int, str]] = {}
+    pending: set[str] = set()
+    if incremental:
+        for h, add_time, status in conn.execute("SELECT info_hash, add_time, display_status FROM tasks"):
+            known[h] = (int(add_time), status)
+            if status in ACTIVE_STATUS:
+                pending.add(h)
+        pending |= {h for h in (must_find or ()) if h}
+
+    page, fetched, kept, pages_done, changed = 1, 0, 0, 0, 0
     info: dict = {"count": None, "page_count": None, "quota": None, "total": None}
-    stopped_by, last_page_kept = "cap", False
+    stopped_by, last_page_interesting = "cap", False
     while page <= cap:
         if page > 1:
             time.sleep(config.PAGE_DELAY)
@@ -83,12 +104,24 @@ def _sync_115(conn: sqlite3.Connection, client: client115.Client115, page_size: 
                 info[k] = d.get(k)
         tasks = d.get("tasks") or []
         pages_done, fetched = page, fetched + len(tasks)
-        keep = [t for t in tasks if str(t.get("info_hash") or "").lower() in hashes]
-        kept += len(keep)
-        if keep:
-            db.upsert_tasks(conn, keep, now)
-        last_page_kept = bool(keep)
-        if not tasks or not keep:
+        sa = [t for t in tasks if str(t.get("info_hash") or "").lower() in hashes]
+        if sa:
+            db.upsert_tasks(conn, sa, now)
+        kept += len(sa)
+        interesting = 0
+        for t in sa:
+            h = str(t.get("info_hash") or "").lower()
+            k = known.get(h)
+            is_changed = k is None or k != (int(t.get("add_time") or 0), str(t.get("display_status") or ""))
+            if is_changed or t.get("display_status") in ACTIVE_STATUS or h in pending:
+                interesting += 1
+            changed += int(is_changed)
+            pending.discard(h)
+        last_page_interesting = bool(sa) if not incremental else interesting > 0
+        if not tasks:
+            stopped_by = "end"
+            break
+        if not last_page_interesting and not pending:
             stopped_by = "early"
             break
         if info["page_count"] and page >= int(info["page_count"]):
@@ -96,18 +129,49 @@ def _sync_115(conn: sqlite3.Connection, client: client115.Client115, page_size: 
             break
         page += 1
 
-    removed = db.delete_tasks_not_synced(conn, now) if stopped_by != "cap" else 0
+    # 只有全量且完整覆盖时才能断定"没拉到的任务已不在 115 上"
+    removed = db.delete_tasks_not_synced(conn, now) if (not incremental and stopped_by != "cap") else 0
     hint = ""
-    if stopped_by == "cap" and last_page_kept:
-        hint = (f"已达{'自动模式' if auto else '最大页数'}上限 {cap} 页，最后一页仍有 SaveAnna 任务，"
-                f"可能未取完（115 共 {info['page_count']} 页）")
+    if stopped_by == "cap" and (last_page_interesting or pending):
+        what = "仍有 SaveAnna 任务" if not incremental else f"仍有变化的任务（{len(pending)} 个未找到）"
+        hint = (f"已达{'自动模式' if auto else '最大页数'}上限 {cap} 页，{what}，可能未取完"
+                f"（115 共 {info['page_count']} 页）")
     result = {
+        "mode": "incremental" if incremental else "full",
         "pages_fetched": pages_done, "tasks_fetched": fetched, "tasks_kept": kept,
-        "tasks_removed": removed, "stopped_by": stopped_by, "hint": hint, "auto": auto,
+        "tasks_changed": changed if incremental else None, "tasks_removed": removed,
+        "pending_missing": len(pending),
+        "stopped_by": stopped_by, "hint": hint, "auto": auto,
         "page_size": page_size, "max_pages": max_pages, **info, "synced_at": now,
     }
     db.meta_set(conn, {"last_115_sync": now, "115_meta": json.dumps(result, ensure_ascii=False)})
     return result
+
+
+# ---- 账号与空间 ---------------------------------------------------------------
+
+_account_cache: dict = {"data": None, "at": 0.0}
+ACCOUNT_TTL = 300  # 秒；账号与空间变化慢，不必每次刷新页面都请求 115
+
+
+def account_info(client: client115.Client115, refresh: bool = False) -> dict:
+    """115 账号昵称 / uid / 头像 + 网盘空间（字节），带 5 分钟缓存。"""
+    if not refresh and _account_cache["data"] and time.time() - _account_cache["at"] < ACCOUNT_TTL:
+        return {**_account_cache["data"], "cached": True}
+    user = client.user_info()
+    storage = client.storage_info().get("1") or {}
+    used = int(storage.get("size_used") or storage.get("used") or 0)
+    total = int(storage.get("total") or 0)
+    data = {
+        "user_name": str(user.get("user_name") or ""),
+        "user_id": str(user.get("user_id") or ""),
+        "face": str(user.get("face") or ""),
+        "vip": bool(user.get("vip")),
+        "used": used, "total": total, "remain": max(0, total - used),
+        "fetched_at": int(time.time()),
+    }
+    _account_cache.update(data=data, at=time.time())
+    return {**data, "cached": False}
 
 
 # ---- 提交 / 重试 ------------------------------------------------------------
@@ -165,6 +229,11 @@ def _submit(conn: sqlite3.Connection, client: client115.Client115, btih_list: li
     errors: list[str] = []
     no = 0
     first_step = True
+    ok_hashes: list[str] = []  # 添加成功的（前端据此从选中里移除）
+    failed_hashes: list[str] = []  # 添加失败的（前端保留选中，便于重试）
+
+    def outcome() -> dict:
+        return {"ok": list(ok_hashes), "failed": list(failed_hashes)}
 
     def fail(step: str, kind: str, chunk: list, e: Exception):
         hashes = [h for h, _ in chunk]
@@ -195,7 +264,7 @@ def _submit(conn: sqlite3.Connection, client: client115.Client115, btih_list: li
                     summary["delete_failed"] += len(chunk)
                     yield fail("delete", kind, chunk, e)
                     if isinstance(e, (client115.LoginExpired, client115.CookieError)):
-                        yield {"type": "error", "message": str(e)}
+                        yield {"type": "error", "message": str(e), **outcome()}
                         return
             no += 1
             try:
@@ -214,29 +283,35 @@ def _submit(conn: sqlite3.Connection, client: client115.Client115, btih_list: li
                     summary["add_failed"] += len(failed_idx)
                     db.add_logs(conn, [(run_id, kind, "add", hashes[i], 0, msg, stamp) for i in failed_idx]
                                 + [(run_id, kind, "add", hashes[i], 1, "", stamp) for i in range(len(chunk)) if i not in failed_idx])
+                    failed_hashes.extend(hashes[i] for i in failed_idx)
+                    ok_hashes.extend(hashes[i] for i in range(len(chunk)) if i not in failed_idx)
                     yield {"type": "step", "no": no, "kind": kind, "step": "add",
                            "count": len(chunk), "ok": False,
                            "message": f"{len(failed_idx)}/{len(chunk)} 条被 115 拒绝：{msg}"}
                 else:
                     db.add_logs(conn, [(run_id, kind, "add", h, 1, json.dumps(resp, ensure_ascii=False)[:300], stamp)
                                        for h in hashes])
+                    ok_hashes.extend(hashes)
                     yield {"type": "step", "no": no, "kind": kind, "step": "add",
                            "count": len(chunk), "ok": True, "message": ""}
                 summary["retried" if kind == "retry" else "added"] += n_ok
                 if rejected and all("登录" in str(r.get("error") or "") for r in rejected):
-                    yield {"type": "error", "message": "Cookie 可能已失效，请更新 cookie 文件"}
+                    yield {"type": "error", "message": "Cookie 可能已失效，请更新 cookie 文件", **outcome()}
                     return
             except (client115.ApiError115, client115.CookieError) as e:
                 summary["add_failed"] += len(chunk)
+                failed_hashes.extend(hashes)
                 yield fail("add", kind, chunk, e)
                 if isinstance(e, (client115.LoginExpired, client115.CookieError)):
-                    yield {"type": "error", "message": str(e)}
+                    yield {"type": "error", "message": str(e), **outcome()}
                     return
 
+    # 提交后刷新：刚提交 / 重试的任务是必须找到的目标，重试的任务会留在列表深处的原位置
+    targets = {h for h, _ in c["new"]} | {h for h, _ in c["retry"]}
     sync, sync_error = None, ""
     try:
-        sync = _sync_115(conn, client, config.DEFAULT_PAGE_SIZE, 1, True)
+        sync = _sync_115(conn, client, config.DEFAULT_PAGE_SIZE, 1, True, must_find=targets)
     except (client115.ApiError115, client115.CookieError) as e:
         sync_error = f"提交后刷新 115 状态失败：{e}"
     yield {"type": "done", "summary": summary, "errors": errors, "sync": sync,
-           "sync_error": sync_error, "run_id": run_id}
+           "sync_error": sync_error, "run_id": run_id, **outcome()}

@@ -72,6 +72,16 @@ class Fake115:
                 "path": [{"cid": "0", "name": "根目录"}, {"cid": "9", "name": "目标"}],
                 "items": [{"cid": "9", "name": "目标", "pid": str(cid)}]}
 
+    def user_info(self):
+        self.calls.append(("user_info",))
+        self._maybe("user_info")
+        return {"user_name": "测试账号", "user_id": 123, "face": "https://example.invalid/a.jpg", "vip": 1}
+
+    def storage_info(self):
+        self.calls.append(("storage_info",))
+        self._maybe("storage_info")
+        return {"1": {"total": 1000, "size_used": 250, "size_remain": 750}, "4": {"total": 1000, "used": 0}}
+
 
 @pytest.fixture
 def conn(tmp_path) -> sqlite3.Connection:

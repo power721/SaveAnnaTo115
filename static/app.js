@@ -26,11 +26,13 @@
     pageSize: num(LS.get('page_size', 500)) || 500,
     maxPages: num(LS.get('max_pages', 3)) || 3,
     auto: LS.get('auto', '1') !== '0',
+    fullSync: LS.get('full_sync', '0') === '1',  // 一次性：勾选后只对下一次同步生效
     tableSize: num(LS.get('table_size', 100)) || 100,
     wpPathId: LS.get('wp_path_id', ''),
     wpPathName: LS.get('wp_path_name', ''),
     save() {
       LS.set('page_size', this.pageSize); LS.set('max_pages', this.maxPages); LS.set('auto', this.auto ? '1' : '0');
+      LS.set('full_sync', this.fullSync ? '1' : '0');
       LS.set('table_size', this.tableSize); LS.set('wp_path_id', this.wpPathId); LS.set('wp_path_name', this.wpPathName);
     },
   };
@@ -60,6 +62,8 @@
   const fmtGB = (gb) => gb >= 1024 ? (gb / 1024).toFixed(2) + ' TB' : gb >= 100 ? gb.toFixed(0) + ' GB' : gb >= 10 ? gb.toFixed(1) + ' GB' : num(gb).toFixed(2) + ' GB';
   const fmtBytes = (b) => b >= 1e12 ? (b / 1e12).toFixed(2) + ' TB' : b >= 1e9 ? (b / 1e9).toFixed(2) + ' GB' : b >= 1e6 ? (b / 1e6).toFixed(1) + ' MB' : b >= 1e3 ? (b / 1e3).toFixed(0) + ' KB' : (b || 0) + ' B';
   const fmtTime = (ts) => ts ? new Date(ts * 1000).toLocaleString('zh-CN', { hour12: false }) : '–';
+  // 网盘空间按 1024 进制（与 115 自己的显示一致）
+  const fmtSpace = (b) => { const u = ['B', 'KB', 'MB', 'GB', 'TB', 'PB']; let i = 0; b = num(b); while (b >= 1024 && i < u.length - 1) { b /= 1024; i++; } return (i >= 3 ? b.toFixed(2) : b.toFixed(0)) + ' ' + u[i]; };
   function ago(ts) {
     if (!ts) return '–';
     const d = Date.now() / 1000 - ts;
@@ -121,8 +125,10 @@
     $('#quota-total').textContent = m.total ?? '–';
     const parts = [];
     if (m.count != null) parts.push(`115 共 ${m.count} 条任务 / ${m.page_count} 页`);
-    if (m.synced_at) parts.push(`${ago(m.synced_at)}同步`);
-    if (m.pages_fetched) parts.push(`拉取 ${m.pages_fetched} 页，SaveAnna ${m.tasks_kept} 条`);
+    if (m.synced_at) parts.push(`${ago(m.synced_at)}${m.mode === 'incremental' ? '增量' : '全量'}同步`);
+    if (m.pages_fetched) {
+      parts.push(`拉取 ${m.pages_fetched} 页，SaveAnna ${m.tasks_kept} 条` + (m.mode === 'incremental' ? `（${m.tasks_changed ?? 0} 条有变化）` : ''));
+    }
     const info = $('#s115-info');
     if (m.hint) info.innerHTML = `<span class="warn">⚠️ ${esc(m.hint)}</span>${parts.length ? ' · ' + esc(parts.join(' · ')) : ''}`;
     else info.textContent = parts.join(' · ');
@@ -234,6 +240,26 @@
   }
   function toggle(btih, on) { on ? state.selection.add(btih) : state.selection.delete(btih); }
 
+  // ---------- 115 账号与空间 ----------
+  async function loadAccount(refresh = false) {
+    try {
+      const a = await getJSON('/api/account' + (refresh ? '?refresh=true' : ''));
+      $('#acc-name').textContent = a.user_name || '–';
+      $('#acc-name').title = `uid ${a.user_id}`;
+      const face = $('#acc-face');
+      if (a.face) { face.src = a.face; face.hidden = false; }
+      const total = num(a.total), used = num(a.used), pct = total ? Math.min(100, used / total * 100) : 0;
+      $('#acc-space').textContent = `空间 ${fmtSpace(used)} / ${fmtSpace(total)}${total ? `（${pct.toFixed(1)}%）` : ''}`;
+      $('#acc-space').title = `剩余 ${fmtSpace(a.remain)}`;
+      const bar = $('#acc-space-bar');
+      bar.style.width = pct + '%';
+      bar.classList.toggle('high', pct >= 90);
+    } catch (e) {
+      $('#acc-name').textContent = '账号信息获取失败';
+      $('#acc-name').title = e.message;
+    }
+  }
+
   // ---------- 同步 ----------
   async function syncSaveanna() {
     const b = $('#btn-sync-sa'); b.disabled = true; $('#sa-info').textContent = '同步中…';
@@ -247,13 +273,16 @@
   async function sync115() {
     state.busy = true; const b = $('#btn-sync-115'); b.disabled = true;
     $('#s115-info').textContent = '拉取中…';
+    const full = S.fullSync;
     try {
-      const p = new URLSearchParams({ page_size: S.pageSize, max_pages: S.maxPages, auto: S.auto });
+      const p = new URLSearchParams({ page_size: S.pageSize, max_pages: S.maxPages, auto: S.auto, full });
       const r = await postJSON('/api/sync/115?' + p, {});
       state.meta['115'] = r;
       await Promise.all([loadMeta(), loadStats()]);
       if (r.hint) toast(r.hint, 'warn', 10000);
-      await loadList();
+      else toast(`${r.mode === 'incremental' ? '增量' : '全量'}同步完成：拉取 ${r.pages_fetched} 页，${r.tasks_changed ?? r.tasks_kept} 条有变化`, 'ok', 4000);
+      if (full) { S.fullSync = false; S.save(); $('#in-full').checked = false; }  // 全量只生效一次
+      await Promise.all([loadList(), loadAccount(true)]);
     } catch (e) { $('#s115-info').textContent = ''; toast(e.message, 'error', 10000); }
     finally { state.busy = false; b.disabled = false; updateSelInfo(); }
   }
@@ -361,7 +390,7 @@
     } catch (e) { log.textContent += `\n出错：${e.message}`; toast(e.message, 'error', 10000); }
     finally {
       state.busy = false; updateSelInfo(); $('#submit-cancel').textContent = '关闭';
-      loadMeta().then(() => Promise.all([loadStats(), loadList()])).catch(() => {});
+      loadMeta().then(() => Promise.all([loadStats(), loadList(), loadAccount(true)])).catch(() => {});
     }
   }
   function handleEvent(ev, log) {
@@ -374,11 +403,16 @@
       $('#progress-fill').style.width = Math.round(ev.no / Math.max(1, state.steps) * 100) + '%';
       log.scrollTop = log.scrollHeight;
     } else if (ev.type === 'done') {
+      // 提交成功的从选中里移除；失败 / 被跳过的保留选中，方便处理后再提交
+      (ev.ok || []).forEach((h) => state.selection.delete(h));
       const s = ev.summary;
+      const kept = (ev.failed || []).length;
       log.textContent += `\n完成：新增 ${s.added} 条，重试 ${s.retried} 条，删除失败 ${s.delete_failed} 条，添加失败 ${s.add_failed} 条${ev.sync_error ? '\n' + ev.sync_error : ''}\n`;
+      if (kept) log.textContent += `${kept} 条添加失败，仍保持选中，可处理后重新提交\n`;
       $('#progress-fill').style.width = '100%';
       toast(`完成：新增 ${s.added}，重试 ${s.retried}，添加失败 ${s.add_failed}`, s.add_failed || s.delete_failed ? 'warn' : 'ok', 8000);
     } else if (ev.type === 'error') {
+      (ev.ok || []).forEach((h) => state.selection.delete(h));
       log.textContent += `\n错误：${ev.message}\n`;
       toast(ev.message, 'error', 10000);
     }
@@ -455,13 +489,13 @@
   // ---------- 事件绑定 ----------
   function bindUI() {
     // 设置项
-    const inPageSize = $('#in-page-size'), inMaxPages = $('#in-max-pages'), inAuto = $('#in-auto');
-    inPageSize.value = S.pageSize; inMaxPages.value = S.maxPages; inAuto.checked = S.auto;
+    const inPageSize = $('#in-page-size'), inMaxPages = $('#in-max-pages'), inAuto = $('#in-auto'), inFull = $('#in-full');
+    inPageSize.value = S.pageSize; inMaxPages.value = S.maxPages; inAuto.checked = S.auto; inFull.checked = S.fullSync;
     inMaxPages.disabled = S.auto;
     const applySettings = () => {
       S.pageSize = clampNum(inPageSize.value, ...state.meta.limits.page_size_range, 500);
       S.maxPages = clampNum(inMaxPages.value, ...state.meta.limits.max_pages_range, 3);
-      S.auto = inAuto.checked; inMaxPages.disabled = S.auto;
+      S.auto = inAuto.checked; S.fullSync = inFull.checked; inMaxPages.disabled = S.auto;
       S.save();
       inPageSize.value = S.pageSize; inMaxPages.value = S.maxPages;
     };
@@ -469,7 +503,7 @@
     if (![...$('#in-table-size').options].some((o) => o.value === String(S.tableSize))) $('#in-table-size').value = '100';
     const applyTableSize = () => { S.tableSize = num($('#in-table-size').value) || 100; S.save(); reload(); };
     $('#in-table-size').onchange = applyTableSize;
-    inPageSize.onchange = applySettings; inMaxPages.onchange = applySettings; inAuto.onchange = applySettings;
+    inPageSize.onchange = applySettings; inMaxPages.onchange = applySettings; inAuto.onchange = applySettings; inFull.onchange = applySettings;
     // 同步按钮
     $('#btn-sync-sa').onclick = syncSaveanna;
     $('#btn-sync-115').onclick = sync115;
@@ -545,7 +579,9 @@
   async function init() {
     bindUI();
     try { await loadMeta(); } catch (e) { toast('加载失败：' + e.message + '（服务未启动？）', 'error', 15000); return; }
-    await Promise.all([loadStats(), loadList()]);
+    await Promise.all([loadStats(), loadList(), loadAccount()]);
+    // 首次使用：库里还没有 115 任务时自动做一次全量拉取（之后手动点按钮走增量）
+    if (state.meta.tasks_count === 0 && state.meta.cookie_file.exists) sync115();
   }
   init();
 })();
