@@ -9,12 +9,14 @@ from typing import Any
 
 from . import config, db, services
 
-# 115 状态分组：display_status → 分组；None 表示未提交
+# 115 状态分组：display_status → 分组；None 表示未提交；incomplete = 已完成但进度不足 100%
 STATUS_LABEL = {
     "none": "未提交", "failed": "失败", "forbidden": "违规", "waiting": "等待中",
-    "downloading": "下载中", "paused": "已暂停", "finished": "已完成", "other": "其他",
+    "downloading": "下载中", "paused": "已暂停", "finished": "已完成", "incomplete": "不完整",
+    "other": "其他",
 }
-STATUS_ORDER = ["none", "failed", "waiting", "downloading", "finished", "paused", "forbidden", "other"]
+STATUS_ORDER = ["none", "failed", "waiting", "downloading", "finished", "incomplete", "paused",
+                "forbidden", "other"]
 KNOWN_STATUS = ["failed", "forbidden", "waiting", "downloading", "paused", "finished"]
 STATUS_FILTERS = {
     "none": "k.info_hash IS NULL",
@@ -24,9 +26,16 @@ STATUS_FILTERS = {
     "downloading": "k.display_status = 'downloading'",
     "paused": "k.display_status = 'paused'",
     "finished": "k.display_status = 'finished'",
+    "incomplete": "k.display_status = 'finished' AND k.percent_done < 100",
+    # SaveAnna 只允许认领 100% 完整保存的种子；115 有少量任务标记完成但 percentDone < 100
+    "claimable": "k.display_status = 'finished' AND k.percent_done >= 100",
     "active": "k.display_status IN ('waiting', 'downloading', 'paused')",
     "other": "k.info_hash IS NOT NULL AND k.display_status NOT IN (%s)" % ",".join("?" * len(KNOWN_STATUS)),
 }
+# 行 / 统计共用的分组表达式
+GROUP_SQL = ("CASE WHEN k.info_hash IS NULL THEN 'none' "
+             "WHEN k.display_status = 'finished' AND k.percent_done < 100 THEN 'incomplete' "
+             "ELSE k.display_status END")
 # 死种优先于濒危，再做种数升序、大小降序；btih 作为稳定的末位排序键
 DANGER_FIRST = "CASE t.danger WHEN 'dead' THEN 0 ELSE 1 END"
 SORTS = {
@@ -124,9 +133,16 @@ def row_to_item(row: sqlite3.Row) -> dict:
         "submission_count": row["submission_count"],
         "magnet": services.build_magnet(row["btih"], row["name"]),
         "task": task,
-        "status_group": (row["k_display_status"] if row["k_display_status"] in KNOWN_STATUS
-                         else "other") if has_task else "none",
+        "status_group": status_group(row["k_display_status"], row["k_percent_done"], has_task),
     }
+
+
+def status_group(display_status: str | None, percent: Any, has_task: bool) -> str:
+    if not has_task:
+        return "none"
+    if services.is_incomplete(display_status, percent):
+        return "incomplete"
+    return display_status if display_status in KNOWN_STATUS else "other"
 
 
 def list_torrents(conn: sqlite3.Connection, query: TorrentQuery) -> dict:
@@ -172,18 +188,20 @@ def export_torrents(conn: sqlite3.Connection, query: TorrentQuery | None = None,
 
 
 def stats(conn: sqlite3.Connection) -> dict:
-    rows = conn.execute("""
-        SELECT t.danger, COALESCE(k.display_status, 'none') AS st, COUNT(*) AS n,
-               SUM(CASE WHEN t.claimed = 0 AND t.submitted = 0 THEN 1 ELSE 0 END) AS unsaved
+    rows = conn.execute(f"""
+        SELECT t.danger, {GROUP_SQL} AS st, COUNT(*) AS n,
+               SUM(CASE WHEN t.claimed = 0 AND t.submitted = 0 THEN 1 ELSE 0 END) AS unsaved,
+               SUM(CASE WHEN k.display_status = 'finished' AND k.percent_done >= 100 THEN 1 ELSE 0 END) AS claimable
         FROM torrents t LEFT JOIN tasks k ON k.info_hash = t.btih
         GROUP BY t.danger, st""").fetchall()
-    out: dict[str, Any] = {"total": 0, "unsaved": 0, "by_danger": {}, "by_status": {},
+    out: dict[str, Any] = {"total": 0, "unsaved": 0, "claimable": 0, "by_danger": {}, "by_status": {},
                            "by_danger_unsaved": {}}
     for r in rows:
         st = r["st"]
-        group = st if (st in KNOWN_STATUS or st == "none") else "other"
+        group = st if (st in KNOWN_STATUS or st in ("none", "incomplete")) else "other"
         out["total"] += r["n"]
         out["unsaved"] += r["unsaved"] or 0
+        out["claimable"] += r["claimable"] or 0
         out["by_danger"][r["danger"]] = out["by_danger"].get(r["danger"], 0) + r["n"]
         out["by_danger_unsaved"][r["danger"]] = out["by_danger_unsaved"].get(r["danger"], 0) + (r["unsaved"] or 0)
         out["by_status"][group] = out["by_status"].get(group, 0) + r["n"]
@@ -215,6 +233,7 @@ def meta(conn: sqlite3.Connection) -> dict:
         "cookie_file": {"exists": config.COOKIE_FILE.exists(), "name": config.COOKIE_FILE.name},
         "limits": {
             "add_batch": config.ADD_BATCH, "submit_limit": config.SUBMIT_LIMIT,
+            "claim_batch": config.CLAIM_BATCH,
             "page_size_range": list(config.PAGE_SIZE_RANGE),
             "max_pages_range": list(config.MAX_PAGES_RANGE),
             "auto_max_pages": config.AUTO_MAX_PAGES,

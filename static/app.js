@@ -102,7 +102,8 @@
     const m = state.meta;
     fillSelect($('#f-danger'), m.focus_danger.map((d) => ({ value: d, label: m.danger_labels[d] || d })));
     fillSelect($('#f-source'), m.sources.map((s) => ({ value: s.id, label: s.zh || s.en || s.id })));
-    fillSelect($('#f-status'), m.status_order.map((k) => ({ value: k, label: m.status_labels[k] })), [{ value: 'active', label: '进行中（等待 / 下载中 / 暂停）' }]);
+    fillSelect($('#f-status'), m.status_order.map((k) => ({ value: k, label: m.status_labels[k] })),
+      [{ value: 'active', label: '进行中（等待 / 下载中 / 暂停）' }, { value: 'claimable', label: '已完成且 100%（可认领）' }]);
     renderDomainChips();
     renderSaveDir();
     render115Info();
@@ -142,9 +143,12 @@
     };
     m.focus_danger.forEach((d) => add(`<b>${s.by_danger[d] || 0}</b> ${esc(m.danger_labels[d])}`, '', `其中未保存 ${s.by_danger_unsaved[d] || 0} 条`));
     add(`<b>${s.unsaved}</b> 未保存`, 'warn', '既没有被认领，也没有网盘提交');
+    const pickStatus = (k) => { F.status = k; $('#f-status').value = k; reload(); };
     m.status_order.forEach((k) => {
       if (k === 'other' && !s.by_status.other) return;
-      add(`<b>${s.by_status[k] || 0}</b> ${esc(L[k])}`, 'st-' + k, '点击按此 115 状态筛选', () => { F.status = k; $('#f-status').value = k; reload(); });
+      const title = { incomplete: '115 标记完成但进度不足 100%，可重新提交（点击筛选）' }[k] || '点击按此 115 状态筛选';
+      add(`<b>${s.by_status[k] || 0}</b> ${esc(L[k])}`, 'st-' + k, title, () => pickStatus(k));
+      if (k === 'finished') add(`<b>${s.claimable || 0}</b> 可认领`, 'st-finished', '115 已完成且进度 100% 的种子，可到 SaveAnna 批量认领（点击筛选）', () => pickStatus('claimable'));
     });
     add(`<b>${s.total}</b> 合计`, 'muted');
   }
@@ -185,7 +189,9 @@
     const L = state.meta.status_labels;
     if (!item.task) return `<span class="badge st-none">${esc(L.none)}</span>`;
     const g = item.status_group; let extra = '';
-    if (g === 'downloading') extra = `<div class="bar"><i style="width:${Math.min(100, num(item.task.percentDone))}%"></i></div><span class="pct">${num(item.task.percentDone).toFixed(1)}%</span>`;
+    const pct = num(item.task.percentDone);
+    if (g === 'downloading' || g === 'incomplete') extra = `<div class="bar"><i style="width:${Math.min(100, pct)}%"></i></div><span class="pct">${pct.toFixed(1)}%</span>`;
+    if (g === 'incomplete') return `<span class="badge st-incomplete" title="115 标记完成但进度不足 100%，可重新提交">${esc(L.incomplete || '不完整')}</span>${extra}`;
     return `<span class="badge st-${g}">${esc(item.task.status_text || L[g] || g)}</span>${extra}`;
   }
   function saveBadge(item) {
@@ -325,7 +331,7 @@
     $('#submit-summary').innerHTML = `
       <ul class="kv">
         <li><b>未提交</b> ${pv.new} 条 → 添加到保存目录</li>
-        <li><b>失败</b> ${pv.retry} 条 → 先删除任务，再重新添加</li>
+        <li><b>失败 / 不完整</b> ${pv.retry} 条 → 先删除任务，再重新添加</li>
         <li><b>跳过</b> ${esc(skipped)}${pv.unknown ? `、不在种子库 ${pv.unknown}` : ''}</li>
         <li><b>保存目录</b> ${esc(saveDirName())}</li>
         <li><b>分批</b> 每 ${state.meta.limits.add_batch} 条一批，共约 ${batches} 步</li>
@@ -362,7 +368,7 @@
     const T = { submit: '新提交', retry: '失败重试', delete: '删除', add: '添加' };
     if (ev.type === 'start') {
       state.steps = ev.steps;
-      log.textContent += `开始：新提交 ${ev.new} 条，失败重试 ${ev.retry} 条，共 ${ev.steps} 步\n`;
+      log.textContent += `开始：新提交 ${ev.new} 条，失败 / 不完整重试 ${ev.retry} 条，共 ${ev.steps} 步\n`;
     } else if (ev.type === 'step') {
       log.textContent += `[${ev.no}/${state.steps}] ${T[ev.kind]} · ${T[ev.step]} ${ev.count} 条 → ${ev.ok ? '成功' : '失败：' + ev.message}\n`;
       $('#progress-fill').style.width = Math.round(ev.no / Math.max(1, state.steps) * 100) + '%';
@@ -391,6 +397,59 @@
       const r = await api('/api/export', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ btih: ids }) });
       downloadBlob(await r.blob(), `saveanna-selected-${stamp()}.json`);
     } catch (e) { toast(e.message, 'error'); }
+  }
+
+  // ---------- 批量认领用磁力 ----------
+  // SaveAnna「批量认领」只读取 xt=urn:btih:，每批最多 2000 个；只应认领 100% 下载完成的种子
+  const claim = { idsFiltered: [], idsSelected: [], ids: [] };
+  const claimMagnet = (btih) => `magnet:?xt=urn:btih:${btih}`;
+  function claimScope() { return document.querySelector('input[name="claim-scope"]:checked').value; }
+  async function openClaimDialog() {
+    const size = state.meta.limits.claim_batch || 2000;
+    $('#claim-batch-size').textContent = size;
+    $('#claim-n-filtered').textContent = '…'; $('#claim-n-selected').textContent = '…';
+    $('#claim-batches').innerHTML = '<li class="empty">加载中…</li>';
+    $('#claim-download').disabled = true;
+    $('#claim-dialog').showModal();
+    const p = filterQS(); p.set('status', 'claimable');  // 强制：115 已完成且进度 100%，其余筛选沿用
+    const selected = [...state.selection];
+    const [filtered, picked] = await Promise.all([
+      getJSON('/api/torrents/ids?' + p),
+      selected.length
+        ? api('/api/export', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ btih: selected }) }).then((r) => r.json())
+        : Promise.resolve({ items: [] }),
+    ]).catch((e) => { toast(e.message, 'error'); return null; });
+    if (!picked) { $('#claim-dialog').close(); return; }
+    claim.idsFiltered = filtered.ids;
+    claim.idsSelected = picked.items.filter((it) => it.status_group === 'finished' && num(it.task.percentDone) >= 100).map((it) => it.btih);
+    $('#claim-n-filtered').textContent = claim.idsFiltered.length;
+    $('#claim-n-selected').textContent = claim.idsSelected.length;
+    const selRadio = document.querySelector('input[name="claim-scope"][value="selected"]');
+    selRadio.disabled = !claim.idsSelected.length;
+    document.querySelector('input[name="claim-scope"][value="filtered"]').checked = true;
+    renderClaimBatches();
+  }
+  function renderClaimBatches() {
+    const size = state.meta.limits.claim_batch || 2000;
+    claim.ids = claimScope() === 'selected' ? claim.idsSelected : claim.idsFiltered;
+    const ids = claim.ids, n = Math.ceil(ids.length / size), ul = $('#claim-batches');
+    ul.innerHTML = !ids.length ? '<li class="empty">没有符合条件的种子</li>'
+      : Array.from({ length: n }, (_, i) => {
+        const a = i * size, b = Math.min(ids.length, (i + 1) * size);
+        return `<li><span>第 ${i + 1} 批 · ${b - a} 条${n > 1 ? `（第 ${a + 1}–${b} 条）` : ''}</span><button class="btn small" data-copy="${i}">复制</button></li>`;
+      }).join('');
+    $('#claim-download').disabled = !ids.length;
+  }
+  function copyClaimBatch(i) {
+    const size = state.meta.limits.claim_batch || 2000;
+    const part = claim.ids.slice(i * size, (i + 1) * size);
+    navigator.clipboard.writeText(part.map(claimMagnet).join('\n'))
+      .then(() => toast(`已复制 ${part.length} 条磁力链接，去 SaveAnna 批量认领处粘贴`, 'ok', 6000))
+      .catch(() => toast('复制失败', 'error'));
+  }
+  function downloadClaimTxt() {
+    const blob = new Blob([claim.ids.map(claimMagnet).join('\n') + '\n'], { type: 'text/plain' });
+    downloadBlob(blob, `saveanna-claim-${stamp()}.txt`);
   }
 
   // ---------- 事件绑定 ----------
@@ -425,6 +484,12 @@
     $('#f-q').oninput = (e) => { clearTimeout(qTimer); qTimer = setTimeout(() => { F.q = e.target.value.trim(); reload(); }, 300); };
     $('#btn-export').onclick = exportFiltered;
     $('#btn-export-sel').onclick = exportSelected;
+    // 批量认领
+    $('#btn-claim').onclick = openClaimDialog;
+    document.querySelectorAll('input[name="claim-scope"]').forEach((r) => { r.onchange = renderClaimBatches; });
+    $('#claim-batches').onclick = (e) => { const b = e.target.closest('button[data-copy]'); if (b) copyClaimBatch(Number(b.dataset.copy)); };
+    $('#claim-close').onclick = () => $('#claim-dialog').close();
+    $('#claim-download').onclick = downloadClaimTxt;
     // 选择
     $('#ck-page').onchange = (e) => { state.items.forEach((it) => toggle(it.btih, e.target.checked)); renderRows(); };
     $('#rows').onchange = (e) => {

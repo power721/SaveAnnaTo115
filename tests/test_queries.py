@@ -76,9 +76,32 @@ def test_item_shape(conn):
 def test_stats(conn):
     seed(conn)
     s = queries.stats(conn)
-    assert s["total"] == 6 and s["unsaved"] == 4
+    assert s["total"] == 6 and s["unsaved"] == 4 and s["claimable"] == 1
     assert s["by_danger"] == {"dead": 3, "critical": 3}
     assert s["by_status"] == {"failed": 1, "downloading": 1, "finished": 1, "other": 1, "none": 2}
+
+
+def test_incomplete_is_its_own_group_and_filter(conn):
+    ids = seed(conn)
+    # ids[3] 已完成 100% → finished；再加一条已完成但 99% → incomplete
+    db.upsert_tasks(conn, [make_task(ids[1], display="finished", status=2) | {"percentDone": 99}], 2)
+    q = lambda **kw: [(it["btih"], it["status_group"]) for it in queries.list_torrents(conn, queries.TorrentQuery(**kw, page_size=100))["items"]]
+    assert q(status="incomplete") == [(ids[1], "incomplete")]
+    assert q(status="finished") == [(ids[1], "incomplete"), (ids[3], "finished")]  # finished 仍包含 99% 的（死种优先排序）
+    assert q(status="claimable") == [(ids[3], "finished")]
+    s = queries.stats(conn)
+    assert s["by_status"]["incomplete"] == 1 and s["by_status"]["finished"] == 1 and s["claimable"] == 1
+    assert "incomplete" in s["status_order"] and queries.STATUS_LABEL["incomplete"] == "不完整"
+
+
+def test_claimable_requires_finished_and_100_percent(conn):
+    ids = seed(conn)
+    # ids[3] 已完成但只有 99%，不可认领
+    db.upsert_tasks(conn, [make_task(ids[3], display="finished", status=2) | {"percentDone": 99}], 2)
+    got = [it["btih"] for it in queries.list_torrents(conn, queries.TorrentQuery(status="claimable", page_size=10))["items"]]
+    assert got == []
+    assert queries.stats(conn)["claimable"] == 0
+    assert [it["btih"] for it in queries.list_torrents(conn, queries.TorrentQuery(status="finished", page_size=10))["items"]] == [ids[3]]
 
 
 def test_export_filtered_and_selected(conn):

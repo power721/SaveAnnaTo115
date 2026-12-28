@@ -42,6 +42,7 @@ PAGE_DELAY = 0.5  # 翻页间隔（秒）
 ADD_BATCH = 115  # 115 一次最多接受 115 条链接
 SUBMIT_LIMIT = 2000  # 单次提交上限（与站点一致）
 BATCH_DELAY = 1.0  # 批间间隔（秒）
+CLAIM_BATCH = 2000  # SaveAnna「批量认领」每批最多 2000 个不同种子
 
 # 默认保存目录（115 目录 id）；留空 = 115 默认离线目录。网页设置可覆盖。
 WP_PATH_ID = _env("SAVEANNA_WP_PATH_ID", "").strip()

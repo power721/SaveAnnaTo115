@@ -37,6 +37,7 @@ def test_index_and_meta(client):
     assert m["torrents_count"] == 4 and m["tasks_count"] == 2
     assert m["domains"][0]["zh"] == "文学小说" and m["status_labels"]["failed"] == "失败"
     assert m["save_dir"]["configured"] is False and m["limits"]["add_batch"] == 115
+    assert m["limits"]["claim_batch"] == 2000
 
 
 def test_torrents_filters_and_pagination(client):

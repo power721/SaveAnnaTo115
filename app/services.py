@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from typing import Iterator
+from typing import Any, Iterator
 from urllib.parse import quote, urlencode
 
 from . import client115, config, db
@@ -42,6 +42,11 @@ def build_magnet(btih: str, name: str) -> str:
     """与 SaveAnna 站点生成的磁力链接格式一致：btih + dn + tracker 列表。"""
     params = [("dn", name)] + [("tr", t) for t in config.TRACKERS]
     return f"magnet:?xt=urn:btih:{btih.lower()}&{urlencode(params, quote_via=quote)}"
+
+
+def is_incomplete(display_status: str | None, percent: Any) -> bool:
+    """115 标记已完成但进度不足 100%（通常是合集里有文件没下全），视为可重新提交。"""
+    return display_status == "finished" and float(percent or 0) < 100
 
 
 # ---- 115 任务同步 ---------------------------------------------------------
@@ -114,7 +119,7 @@ def classify(conn: sqlite3.Connection, btih_list: list[str]) -> dict:
     for part in chunks(ids, 500):
         marks = ",".join("?" * len(part))
         for r in conn.execute(
-            """SELECT t.btih, t.name, k.url, k.display_status
+            """SELECT t.btih, t.name, k.url, k.display_status, k.percent_done
                FROM torrents t LEFT JOIN tasks k ON k.info_hash = t.btih
                WHERE t.btih IN (%s)""" % marks, part):
             rows[r["btih"]] = r
@@ -125,7 +130,7 @@ def classify(conn: sqlite3.Connection, btih_list: list[str]) -> dict:
             out["unknown"] += 1
         elif r["display_status"] is None:
             out["new"].append((b, build_magnet(b, r["name"])))
-        elif r["display_status"] == "failed":
+        elif r["display_status"] == "failed" or is_incomplete(r["display_status"], r["percent_done"]):
             out["retry"].append((b, r["url"] or build_magnet(b, r["name"])))
         else:
             key = r["display_status"] or "other"

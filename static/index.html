@@ -58,6 +58,7 @@
       <option value="add_time">115 添加时间 ↓</option>
     </select></label>
     <span class="spacer"></span>
+    <button id="btn-claim" class="btn claim" title="导出 115 已 100% 下载完成的种子的磁力链接，用于 SaveAnna 批量认领">认领用磁力</button>
     <button id="btn-export" class="btn">导出 JSON</button>
     <button id="btn-export-sel" class="btn" disabled>导出选中</button>
   </div>
@@ -119,6 +120,24 @@
   <div class="actions">
     <button id="submit-cancel" class="btn">取消</button>
     <button id="submit-ok" class="btn primary">确认提交</button>
+  </div>
+</dialog>
+
+<dialog id="claim-dialog">
+  <h2>批量认领用磁力链接</h2>
+  <p class="info">
+    粘贴到 SaveAnna「批量认领」输入框。只包含 115 状态为 <b>已完成且进度 100%</b> 的种子（已标记完成但进度不足 100% 的不计入），每行一条；
+    每批最多 <span id="claim-batch-size">2000</span> 个，站点会自动跳过本账号已认领和重复的种子。
+    认领后回到这里点「同步种子数据」刷新保存状态。
+  </p>
+  <div class="row" id="claim-scope">
+    <label><input type="radio" name="claim-scope" value="filtered" checked> 符合当前筛选的可认领种子 <b id="claim-n-filtered">–</b> 条</label>
+    <label><input type="radio" name="claim-scope" value="selected"> 已选中的可认领种子 <b id="claim-n-selected">–</b> 条</label>
+  </div>
+  <ul class="batches" id="claim-batches"></ul>
+  <div class="actions">
+    <button id="claim-close" class="btn">关闭</button>
+    <button id="claim-download" class="btn">下载 .txt</button>
   </div>
 </dialog>
 

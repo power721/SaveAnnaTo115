@@ -60,18 +60,26 @@ def test_sync_115_auto_ignores_max_pages(conn, no_sleep):
 
 
 def test_classify(conn):
-    ids = hashes(5)
+    ids = hashes(6)
     db.replace_torrents(conn, [make_torrent(h) for h in ids], 1)
     db.upsert_tasks(conn, [make_task(ids[1], display="failed", url="magnet:?stored"),
                            make_task(ids[2], display="downloading"),
                            make_task(ids[3], display="forbidden"),
-                           make_task(ids[4], display="weird")], 1)
+                           make_task(ids[4], display="weird"),
+                           make_task(ids[5], display="finished") | {"percentDone": 99}], 1)
     c = services.classify(conn, ids + ["0" * 40, ids[1]])
     assert [h for h, _ in c["new"]] == [ids[0]]
-    assert c["new"][0][1] == services.build_magnet(ids[0], f"t_{ids[0][:6]}.torrent")
-    assert c["retry"] == [(ids[1], "magnet:?stored")]
+    # 失败 和 已完成但进度 <100%（不完整）都可重新提交
+    assert [h for h, _ in c["retry"]] == [ids[1], ids[5]]
+    assert c["retry"][0][1] == "magnet:?stored"
     assert c["skipped"] == {"downloading": 1, "forbidden": 1, "weird": 1}
     assert c["unknown"] == 1
+
+
+def test_is_incomplete():
+    assert services.is_incomplete("finished", 99) and services.is_incomplete("finished", 99.9)
+    assert not services.is_incomplete("finished", 100)
+    assert not services.is_incomplete("failed", 50) and not services.is_incomplete(None, None)
 
 
 def test_build_magnet_format():

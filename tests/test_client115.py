@@ -94,6 +94,29 @@ def test_add_tasks_form(tmp_path):
     make_client(tmp_path, handler2).add_tasks(["magnet:?x"], "359", "s", 1)
 
 
+def test_move_files_form(tmp_path):
+    def handler(request):
+        assert request.method == "POST" and request.url.path == "/files/move"
+        assert dict(request.url.params) == {}
+        f = form_of(request)
+        assert f["pid"] == ["100"] and f["format"] == ["json"]
+        assert [f["fid[0]"][0], f["fid[1]"][0]] == ["11", "22"]
+        return httpx.Response(200, json={"state": True})
+    make_client(tmp_path, handler).move_files(["11", "22"], "100")
+
+
+def test_list_entries_requests_files_and_folders(tmp_path):
+    def handler(request):
+        p = dict(request.url.params)
+        assert p["nf"] == "0" and p["limit"] == "1150"
+        return httpx.Response(200, json={"state": True, "cid": 5, "count": 2, "offset": 0,
+                                         "data": [{"cid": "9", "n": "dir", "pid": "5", "fc": "0"},
+                                                  {"cid": "8", "n": "file.pdf", "pid": "5", "fc": "1"}],
+                                         "path": [{"cid": "5", "name": "x"}]})
+    d = make_client(tmp_path, handler).list_entries("5", 0, 1150)
+    assert [(i["name"], i["is_dir"]) for i in d["items"]] == [("dir", True), ("file.pdf", False)]
+
+
 def test_state_false_maps_to_api_error(tmp_path):
     c = make_client(tmp_path, lambda r: httpx.Response(200, json={"state": False, "errtype": "x", "errcode": 9, "error": "链接无效"}))
     with pytest.raises(client115.ApiError115) as ei:
@@ -123,5 +146,6 @@ def test_list_folders_parses_items_and_path(tmp_path):
                                          "path": [{"cid": "0", "name": "根目录"}, {"cid": "77", "name": "当前"}]})
     d = make_client(tmp_path, handler).list_folders("77", 115, 115)
     assert d["count"] == 300 and d["cid"] == "77"
-    assert d["items"] == [{"cid": "1", "name": "A", "pid": "77"}, {"cid": "2", "name": "B", "pid": ""}]
+    assert d["items"] == [{"cid": "1", "name": "A", "pid": "77", "is_dir": True},
+                          {"cid": "2", "name": "B", "pid": "", "is_dir": True}]
     assert [p["name"] for p in d["path"]] == ["根目录", "当前"]

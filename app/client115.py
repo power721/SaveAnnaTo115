@@ -162,12 +162,12 @@ class Client115:
         return self._post_form(CD_WEB, {"ac": "add_task_urls"}, data, "add_task_urls")
 
     # ---- 目录接口 ----------------------------------------------------------
-    def list_folders(self, cid: str | int = 0, offset: int = 0, limit: int = 115) -> dict:
-        """列出 cid 下的子文件夹（仅文件夹），附带面包屑路径。"""
-        params = {**FOLDER_PARAMS, "cid": str(cid), "offset": int(offset), "limit": int(limit)}
+    def _list(self, cid: str | int, offset: int, limit: int, nf: str) -> dict:
+        params = {**FOLDER_PARAMS, "nf": nf, "cid": str(cid), "offset": int(offset), "limit": int(limit)}
         d = self._get(FILES_URL, params, "files")
         items = [{"cid": str(it.get("cid") or ""), "name": str(it.get("n") or ""),
-                  "pid": str(it.get("pid") or "")} for it in (d.get("data") or [])]
+                  "pid": str(it.get("pid") or ""), "is_dir": str(it.get("fc", "0")) == "0"}
+                 for it in (d.get("data") or [])]
         path = [{"cid": str(p.get("cid") or ""), "name": str(p.get("name") or "")}
                 for p in (d.get("path") or [])]
         return {
@@ -178,3 +178,22 @@ class Client115:
             "path": path,
             "items": items,
         }
+
+    def list_folders(self, cid: str | int = 0, offset: int = 0, limit: int = 115) -> dict:
+        """列出 cid 下的子文件夹（仅文件夹），附带面包屑路径。"""
+        return self._list(cid, offset, limit, "1")
+
+    def list_entries(self, cid: str | int = 0, offset: int = 0, limit: int = 1150) -> dict:
+        """列出 cid 下的所有条目（文件 + 文件夹）。"""
+        return self._list(cid, offset, limit, "0")
+
+    def folder_name(self, cid: str | int) -> str:
+        """目录名（取面包屑最后一节）。"""
+        path = self.list_folders(cid, 0, 1)["path"]
+        return path[-1]["name"] if path else str(cid)
+
+    def move_files(self, fids: list[str], pid: str | int) -> dict:
+        """把文件 / 文件夹（fid）移动到目录 pid。"""
+        data: dict[str, Any] = {"pid": str(pid), "format": "json"}
+        data.update({f"fid[{i}]": str(f) for i, f in enumerate(fids)})
+        return self._post_form(FILES_URL + "/move", {}, data, "files/move")
