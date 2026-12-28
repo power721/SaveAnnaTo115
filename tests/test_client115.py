@@ -1,0 +1,127 @@
+"""client115：cookie 解析、请求编码、错误映射、目录列表解析。"""
+
+from __future__ import annotations
+
+from urllib.parse import parse_qs
+
+import httpx
+import pytest
+
+from app import client115
+from tests.conftest import write_cookie
+
+
+def make_client(tmp_path, handler, cookie_text=None):
+    cookie = write_cookie(tmp_path) if cookie_text is None else write_cookie(tmp_path, cookie_text)
+    return client115.Client115(cookie_file=cookie, transport=httpx.MockTransport(handler))
+
+
+def form_of(request: httpx.Request) -> dict[str, list[str]]:
+    return parse_qs(request.content.decode(), keep_blank_values=True)
+
+
+def test_parse_cookie_variants():
+    assert client115.parse_cookie("UID=1_a; CID=c; SEID=s") == {"UID": "1_a", "CID": "c", "SEID": "s"}
+    assert client115.parse_cookie("Cookie: UID=1_a;CID=c\nSEID=s\n") == {"UID": "1_a", "CID": "c", "SEID": "s"}
+    assert client115.uid_from_cookie({"UID": "12345_1700000000"}) == "12345"
+    assert client115.uid_from_cookie({"UID": "12345"}) == "12345"
+
+
+def test_cookie_file_missing_or_invalid(tmp_path):
+    c = client115.Client115(cookie_file=tmp_path / "nope.txt", transport=httpx.MockTransport(lambda r: httpx.Response(200)))
+    with pytest.raises(client115.CookieError):
+        c.cookie_header()
+    c2 = make_client(tmp_path, lambda r: httpx.Response(200, json={}), cookie_text="UID=1; foo=bar")
+    with pytest.raises(client115.CookieError):
+        c2.uid()
+
+
+def test_list_tasks_request_shape(tmp_path):
+    seen = {}
+
+    def handler(request):
+        seen["method"] = request.method
+        seen["params"] = dict(request.url.params)
+        seen["body"] = request.content
+        seen["cookie"] = request.headers["cookie"]
+        seen["origin"] = request.headers["origin"]
+        seen["referer"] = request.headers["referer"]
+        return httpx.Response(200, json={"state": True, "tasks": [], "count": 3, "page_count": 1,
+                                         "quota": 9, "total": 2000})
+
+    c = make_client(tmp_path, handler)
+    d = c.list_tasks(2, 500)
+    assert d["count"] == 3 and d["quota"] == 9
+    assert seen["method"] == "POST" and seen["body"] == b""
+    assert seen["params"] == {"ac": "task_lists", "page": "2", "page_size": "500"}
+    assert seen["cookie"].startswith("UID=123_abc") and "CID=c1" in seen["cookie"]
+    assert seen["origin"] == "https://115.com" and seen["referer"] == "https://115.com/"
+
+
+def test_get_sign(tmp_path):
+    def handler(request):
+        assert request.method == "GET"
+        assert dict(request.url.params) == {"ct": "clouddownload", "ac": "space"}
+        return httpx.Response(200, json={"state": True, "sign": "abc", "time": 1700000001})
+    assert make_client(tmp_path, handler).get_sign() == ("abc", 1700000001)
+
+
+def test_delete_tasks_form(tmp_path):
+    def handler(request):
+        assert dict(request.url.params) == {"ac": "task_del"}
+        f = form_of(request)
+        assert f["sign"] == ["s"] and f["time"] == ["1700000000"] and f["uid"] == ["123"]
+        assert f["flag"] == ["0"]
+        assert [f["hash[0]"][0], f["hash[1]"][0]] == ["aa", "bb"]
+        assert request.headers["content-type"].startswith("application/x-www-form-urlencoded")
+        return httpx.Response(200, json={"state": True})
+    make_client(tmp_path, handler).delete_tasks(["aa", "bb"], "s", 1700000000)
+
+
+def test_add_tasks_form(tmp_path):
+    def handler(request):
+        assert dict(request.url.params) == {"ac": "add_task_urls"}
+        f = form_of(request)
+        assert f["savepath"] == [""]
+        assert "wp_path_id" not in f
+        assert f["url[0]"] == ["magnet:?xt=urn:btih:aa&dn=x"]
+        return httpx.Response(200, json={"state": True})
+    make_client(tmp_path, handler).add_tasks(["magnet:?xt=urn:btih:aa&dn=x"], "", "s", 1)
+
+    def handler2(request):
+        assert form_of(request)["wp_path_id"] == ["359"]
+        return httpx.Response(200, json={"state": True})
+    make_client(tmp_path, handler2).add_tasks(["magnet:?x"], "359", "s", 1)
+
+
+def test_state_false_maps_to_api_error(tmp_path):
+    c = make_client(tmp_path, lambda r: httpx.Response(200, json={"state": False, "errtype": "x", "errcode": 9, "error": "链接无效"}))
+    with pytest.raises(client115.ApiError115) as ei:
+        c.list_tasks(1, 10)
+    assert not isinstance(ei.value, client115.LoginExpired)
+    assert "链接无效" in str(ei.value) and ei.value.errcode == 9
+
+
+def test_login_expired(tmp_path):
+    c = make_client(tmp_path, lambda r: httpx.Response(200, json={"state": False, "errno": 40101032, "error": "请重新登录"}))
+    with pytest.raises(client115.LoginExpired):
+        c.list_tasks(1, 10)
+
+
+def test_non_json_response(tmp_path):
+    c = make_client(tmp_path, lambda r: httpx.Response(502, text="bad gateway"))
+    with pytest.raises(client115.ApiError115):
+        c.list_tasks(1, 10)
+
+
+def test_list_folders_parses_items_and_path(tmp_path):
+    def handler(request):
+        p = dict(request.url.params)
+        assert p["cid"] == "77" and p["nf"] == "1" and p["offset"] == "115"
+        return httpx.Response(200, json={"state": True, "cid": 77, "count": 300, "offset": 115,
+                                         "data": [{"cid": "1", "n": "A", "pid": "77"}, {"cid": "2", "n": "B"}],
+                                         "path": [{"cid": "0", "name": "根目录"}, {"cid": "77", "name": "当前"}]})
+    d = make_client(tmp_path, handler).list_folders("77", 115, 115)
+    assert d["count"] == 300 and d["cid"] == "77"
+    assert d["items"] == [{"cid": "1", "name": "A", "pid": "77"}, {"cid": "2", "name": "B", "pid": ""}]
+    assert [p["name"] for p in d["path"]] == ["根目录", "当前"]

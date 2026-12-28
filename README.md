@@ -1,0 +1,91 @@
+# SaveAnna × 115 救援面板
+
+把 [SaveAnna 保存进度](https://101.saveanna.ru/save-progress) 里的**死种 / 濒危种子**和 **115 网盘离线下载**任务放到一个页面里对照管理：
+
+- 拉取 saveanna `data.json`，只保留死种（0 做种）与濒危（1–2 做种）
+- 拉取 115 离线任务列表，**只保存属于 SaveAnna 的磁力**（按 info_hash 匹配），你以前的个人下载任务不会入库
+- 页面上按健康度 / 领域 / 来源 / 115 状态 / 未保存 筛选，支持导出 JSON
+- 一键把**从未提交过**的种子提交到 115，或把**失败**的任务先删再加重新提交；每批 115 条，自动分批
+- 页头常驻显示 115 离线配额
+
+技术栈：Python 3.11+ · FastAPI · SQLite（stdlib）· 原生 HTML/JS（无构建）。
+
+## 快速开始
+
+```bash
+# 1. 把 115 的登录 cookie 存到项目根目录的 115_cookie.txt（一行，形如 k=v; k=v; ...）
+#    需要包含 UID、CID、SEID 三项。浏览器开发者工具 → 115.com 的任意请求 → Cookie 请求头复制即可。
+$ echo 'UID=...; CID=...; SEID=...; ...' > 115_cookie.txt
+
+# 2. 安装依赖并启动
+$ uv sync
+$ uv run python -m app
+# → http://127.0.0.1:8000
+```
+
+首次启动会自动拉一次种子数据；115 任务需要点页面上的「获取 115 任务」。cookie 过期后直接改 `115_cookie.txt`，不用重启。
+
+## 页面说明
+
+| 区域 | 功能 |
+|---|---|
+| 页头 | **115 离线配额**（每次同步 115 后刷新） |
+| 同步种子数据 | 重新拉取 saveanna 数据，整体替换种子表 |
+| 获取 115 任务 | 拉取离线任务列表并入库。「每页条数」默认 500，「最大页数」默认 3；**自动模式**默认开启：逐页拉取直到某一页没有 SaveAnna 任务为止（硬上限 50 页）。三项都保存在浏览器 localStorage |
+| 保存目录 | 新提交 / 重试的任务都提交到这个目录。若设置了环境变量 `SAVEANNA_WP_PATH_ID` 则固定使用它；否则点「选择目录」从 115 目录树中浏览选择（结果保存在 localStorage） |
+| 统计条 | 死种 / 濒危 / 未保存 / 各 115 状态的数量，点 115 状态可快速筛选 |
+| 筛选 | 健康度、来源、115 状态、只看未保存、搜索（名称 / 哈希）、排序；**领域**为彩色多选 chips |
+| 选择 | 勾选单行、全选本页、「全选筛选结果」；可复制磁力、导出选中 |
+| 提交选中到 115 | 未提交的 → 直接添加；失败的 → 先删除任务再重新添加；其它状态跳过。确认框会列出分类明细和配额提醒，提交过程逐批显示进度 |
+| 导出 JSON | 导出当前筛选条件的全部结果（不只当前页） |
+
+## 关于「濒危」的对应关系
+
+saveanna 站点定义：**死种 = 0 做种，濒危 = 1–2 做种**。`data.json` 里 1–2 做种的字段值是 `danger="critical"`，而 `danger="endangered"` 是 3–5 做种，站点并不展示。本工具默认关注 `dead + critical`，可在 `app/config.py` 的 `FOCUS_DANGER` 调整。
+
+## 115 接口说明
+
+| 操作 | 接口 | 备注 |
+|---|---|---|
+| 任务列表 | `POST clouddownload.115.com/web/?ac=task_lists` | 无需 sign |
+| 获取 sign | `GET 115.com/?ct=clouddownload&ac=space` | 写接口需要的 `sign` / `time` 由服务端下发，不需要本地计算 |
+| 删除任务 | `POST clouddownload.115.com/web/?ac=task_del` | `flag=0` 只删任务，不删已下载文件 |
+| 添加任务 | `POST clouddownload.115.com/web/?ac=add_task_urls` | 一次最多 115 条 |
+| 目录列表 | `GET webapi.115.com/files?nf=1&stdir=1...` | 只列文件夹，返回面包屑 |
+
+## 配置（环境变量）
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `SAVEANNA_COOKIE_FILE` | `./115_cookie.txt` | cookie 文件路径 |
+| `SAVEANNA_DATA_DIR` | `./data` | SQLite 数据库目录 |
+| `SAVEANNA_DATA_URL` | `https://101.saveanna.ru/save-progress/data.json` | 种子进度数据地址 |
+| `SAVEANNA_WP_PATH_ID` | 空 | 固定保存目录 id；设置后页面不可更改 |
+| `SAVEANNA_HOST` / `SAVEANNA_PORT` | `127.0.0.1` / `8000` | 监听地址 |
+
+## API
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/sync/saveanna` | 同步种子数据 |
+| POST | `/api/sync/115?page_size=&max_pages=&auto=` | 拉取 115 任务 |
+| GET | `/api/meta` | 领域 / 来源 / 上次同步 / 配额等 |
+| GET | `/api/stats` | 统计 |
+| GET | `/api/torrents` | 列表（`danger` `domain` `source` `status` `unsaved` `q` `sort` `page` `page_size`） |
+| GET | `/api/torrents/ids` | 同筛选条件下的全部 btih |
+| GET / POST | `/api/export` | 导出筛选结果 / 选中项 |
+| POST | `/api/submit/preview` | 预览提交分类 |
+| POST | `/api/submit` | 提交，NDJSON 事件流 |
+| GET | `/api/folders?cid=&offset=&limit=` | 目录浏览 |
+| GET | `/api/logs` | 提交日志 |
+
+## 测试
+
+```bash
+$ uv run pytest
+```
+
+## 注意
+
+- cookie 文件与 `data/` 目录已在 `.gitignore` 中，请勿提交。
+- 本工具只调用 115 网页版接口，请遵守 115 的使用条款，批量提交请自行控制节奏。

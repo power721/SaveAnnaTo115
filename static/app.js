@@ -1,0 +1,486 @@
+/* SaveAnna × 115 救援面板 前端逻辑（原生 JS，无构建） */
+(() => {
+  'use strict';
+
+  const $ = (s) => document.querySelector(s);
+  const LS = {
+    get(key, dflt) { const v = localStorage.getItem('sa115.' + key); return v === null ? dflt : v; },
+    set(key, val) { localStorage.setItem('sa115.' + key, String(val)); },
+  };
+
+  const state = {
+    meta: null,
+    stats: null,
+    items: [],
+    total: 0,
+    page: 1,
+    pages: 1,
+    selection: new Set(),
+    busy: false,
+    steps: 0,
+    dir: { cid: '0', items: [], count: 0, path: [], loading: false },
+  };
+
+  // 设置（持久化到 localStorage）
+  const S = {
+    pageSize: num(LS.get('page_size', 500)) || 500,
+    maxPages: num(LS.get('max_pages', 3)) || 3,
+    auto: LS.get('auto', '1') !== '0',
+    tableSize: num(LS.get('table_size', 100)) || 100,
+    wpPathId: LS.get('wp_path_id', ''),
+    wpPathName: LS.get('wp_path_name', ''),
+    save() {
+      LS.set('page_size', this.pageSize); LS.set('max_pages', this.maxPages); LS.set('auto', this.auto ? '1' : '0');
+      LS.set('table_size', this.tableSize); LS.set('wp_path_id', this.wpPathId); LS.set('wp_path_name', this.wpPathName);
+    },
+  };
+  const clampNum = (v, lo, hi, dflt) => { v = Math.round(num(v)); return v ? Math.min(hi, Math.max(lo, v)) : dflt; };
+
+  // 筛选条件
+  const F = { danger: '', domains: new Set(), source: '', status: '', unsaved: false, q: '', sort: 'default' };
+  function filterQS() {
+    const p = new URLSearchParams();
+    if (F.danger) p.set('danger', F.danger);
+    F.domains.forEach((d) => p.append('domain', d));
+    if (F.source) p.set('source', F.source);
+    if (F.status) p.set('status', F.status);
+    if (F.unsaved) p.set('unsaved', 'true');
+    if (F.q) p.set('q', F.q);
+    if (F.sort !== 'default') p.set('sort', F.sort);
+    return p;
+  }
+  function reload(resetPage = true) {
+    if (resetPage) state.page = 1;
+    return loadList();
+  }
+
+  // ---------- 工具函数 ----------
+  function num(v) { return Number(v) || 0; }
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const fmtGB = (gb) => gb >= 1024 ? (gb / 1024).toFixed(2) + ' TB' : gb >= 100 ? gb.toFixed(0) + ' GB' : gb >= 10 ? gb.toFixed(1) + ' GB' : num(gb).toFixed(2) + ' GB';
+  const fmtBytes = (b) => b >= 1e12 ? (b / 1e12).toFixed(2) + ' TB' : b >= 1e9 ? (b / 1e9).toFixed(2) + ' GB' : b >= 1e6 ? (b / 1e6).toFixed(1) + ' MB' : b >= 1e3 ? (b / 1e3).toFixed(0) + ' KB' : (b || 0) + ' B';
+  const fmtTime = (ts) => ts ? new Date(ts * 1000).toLocaleString('zh-CN', { hour12: false }) : '–';
+  function ago(ts) {
+    if (!ts) return '–';
+    const d = Date.now() / 1000 - ts;
+    if (d < 60) return '刚刚';
+    if (d < 3600) return Math.floor(d / 60) + ' 分钟前';
+    if (d < 86400) return Math.floor(d / 3600) + ' 小时前';
+    return Math.floor(d / 86400) + ' 天前';
+  }
+  async function api(path, opts) {
+    const r = await fetch(path, opts);
+    if (!r.ok) {
+      let detail = '';
+      try { const j = await r.json(); detail = typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail); } catch { detail = r.statusText; }
+      throw new Error(detail || ('HTTP ' + r.status));
+    }
+    return r;
+  }
+  const getJSON = (path) => api(path).then((r) => r.json());
+  const postJSON = (path, body) => api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then((r) => r.json());
+  function toast(msg, kind = 'info', ms = 5000) {
+    const el = document.createElement('div');
+    el.className = 'toast ' + kind; el.textContent = msg;
+    $('#toasts').appendChild(el);
+    setTimeout(() => { el.classList.add('out'); setTimeout(() => el.remove(), 400); }, ms);
+  }
+  function fillSelect(sel, options, extra = []) {
+    const cur = sel.value;
+    sel.innerHTML = '<option value="">全部</option>' + options.concat(extra).map((o) => `<option value="${esc(o.value)}">${esc(o.label)}</option>`).join('');
+    sel.value = [...sel.options].some((o) => o.value === cur) ? cur : '';
+  }
+  function downloadBlob(blob, name) {
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }
+  const stamp = () => new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
+
+  // ---------- meta / 统计 ----------
+  async function loadMeta() {
+    state.meta = await getJSON('/api/meta');
+    const m = state.meta;
+    fillSelect($('#f-danger'), m.focus_danger.map((d) => ({ value: d, label: m.danger_labels[d] || d })));
+    fillSelect($('#f-source'), m.sources.map((s) => ({ value: s.id, label: s.zh || s.en || s.id })));
+    fillSelect($('#f-status'), m.status_order.map((k) => ({ value: k, label: m.status_labels[k] })), [{ value: 'active', label: '进行中（等待 / 下载中 / 暂停）' }]);
+    renderDomainChips();
+    renderSaveDir();
+    render115Info();
+    renderSaInfo();
+    if (!m.cookie_file.exists) toast(`未找到 ${m.cookie_file.name}，115 相关功能不可用`, 'error', 10000);
+    if (m.torrents_count === 0) toast('种子库为空，请先点击「同步种子数据」', 'warn', 10000);
+  }
+  function renderSaInfo() {
+    const s = state.meta.saveanna;
+    $('#sa-info').textContent = s.last_sync ? `共 ${state.meta.torrents_count} 条 · ${ago(s.last_sync)}同步 · 数据时间 ${fmtTime(Date.parse(s.scrape_time || s.generated_at) / 1000)}` : '尚未同步';
+  }
+  function render115Info() {
+    const m = state.meta['115'];
+    $('#quota-left').textContent = m.quota ?? '–';
+    $('#quota-total').textContent = m.total ?? '–';
+    const parts = [];
+    if (m.count != null) parts.push(`115 共 ${m.count} 条任务 / ${m.page_count} 页`);
+    if (m.synced_at) parts.push(`${ago(m.synced_at)}同步`);
+    if (m.pages_fetched) parts.push(`拉取 ${m.pages_fetched} 页，SaveAnna ${m.tasks_kept} 条`);
+    const info = $('#s115-info');
+    if (m.hint) info.innerHTML = `<span class="warn">⚠️ ${esc(m.hint)}</span>${parts.length ? ' · ' + esc(parts.join(' · ')) : ''}`;
+    else info.textContent = parts.join(' · ');
+  }
+  async function loadStats() {
+    state.stats = await getJSON('/api/stats');
+    renderStats();
+  }
+  function renderStats() {
+    const s = state.stats, m = state.meta, L = m.status_labels;
+    const el = $('#stats'); el.innerHTML = '';
+    const add = (text, cls, title, onclick) => {
+      const d = document.createElement('span');
+      d.className = 'chipstat ' + cls + (onclick ? ' click' : '');
+      d.title = title; d.innerHTML = text;
+      if (onclick) d.onclick = onclick;
+      el.appendChild(d);
+    };
+    m.focus_danger.forEach((d) => add(`<b>${s.by_danger[d] || 0}</b> ${esc(m.danger_labels[d])}`, '', `其中未保存 ${s.by_danger_unsaved[d] || 0} 条`));
+    add(`<b>${s.unsaved}</b> 未保存`, 'warn', '既没有被认领，也没有网盘提交');
+    m.status_order.forEach((k) => {
+      if (k === 'other' && !s.by_status.other) return;
+      add(`<b>${s.by_status[k] || 0}</b> ${esc(L[k])}`, 'st-' + k, '点击按此 115 状态筛选', () => { F.status = k; $('#f-status').value = k; reload(); });
+    });
+    add(`<b>${s.total}</b> 合计`, 'muted');
+  }
+  function renderDomainChips() {
+    const box = $('#f-domains'); box.innerHTML = '';
+    state.meta.domains.forEach((d) => {
+      const b = document.createElement('button');
+      b.type = 'button'; b.className = 'chip' + (F.domains.has(d.id) ? ' on' : '');
+      b.textContent = d.zh || d.id; b.title = d.en || d.id; b.style.setProperty('--c', d.color || '#888');
+      b.onclick = () => { F.domains.has(d.id) ? F.domains.delete(d.id) : F.domains.add(d.id); renderDomainChips(); reload(); };
+      box.appendChild(b);
+    });
+    if (F.domains.size) {
+      const c = document.createElement('button'); c.type = 'button'; c.className = 'chip clear'; c.textContent = '清除领域筛选';
+      c.onclick = () => { F.domains.clear(); renderDomainChips(); reload(); };
+      box.appendChild(c);
+    }
+  }
+
+  // ---------- 列表 ----------
+  async function loadList() {
+    const p = filterQS(); p.set('page', state.page); p.set('page_size', S.tableSize);
+    try {
+      const d = await getJSON('/api/torrents?' + p);
+      state.items = d.items; state.total = d.total; state.page = d.page; state.pages = d.pages;
+      renderRows();
+      $('#list-info').textContent = `共 ${d.total} 条 · 第 ${d.page} / ${d.pages} 页`;
+      $('#pg-label').textContent = `${d.page} / ${d.pages}`;
+      $('#pg-prev').disabled = d.page <= 1; $('#pg-next').disabled = d.page >= d.pages;
+    } catch (e) { toast(e.message, 'error'); }
+  }
+  function domainChips(item) {
+    const map = Object.fromEntries(state.meta.domains.map((d) => [d.id, d]));
+    return item.domains.map((id) => { const d = map[id]; return `<span class="dchip" style="--c:${d ? d.color : '#888'}" title="${esc(d ? d.en : id)}">${esc(d ? d.zh : id)}</span>`; }).join('');
+  }
+  function sourceName(id) { const s = state.meta.sources.find((x) => x.id === id); return s ? (s.zh || s.en || id) : id; }
+  function statusBadge(item) {
+    const L = state.meta.status_labels;
+    if (!item.task) return `<span class="badge st-none">${esc(L.none)}</span>`;
+    const g = item.status_group; let extra = '';
+    if (g === 'downloading') extra = `<div class="bar"><i style="width:${Math.min(100, num(item.task.percentDone))}%"></i></div><span class="pct">${num(item.task.percentDone).toFixed(1)}%</span>`;
+    return `<span class="badge st-${g}">${esc(item.task.status_text || L[g] || g)}</span>${extra}`;
+  }
+  function saveBadge(item) {
+    const parts = [];
+    if (item.claimed) parts.push(`认领 ${item.claim_count}`);
+    if (item.submitted) parts.push(`网盘 ${item.submission_count}`);
+    return parts.length ? `<span class="ok">${parts.join(' · ')}</span>` : '<span class="warn">未保存</span>';
+  }
+  function renderRows() {
+    const tb = $('#rows');
+    if (!state.items.length) {
+      tb.innerHTML = `<tr><td colspan="12" class="empty">${state.meta.torrents_count ? '没有符合筛选条件的种子' : '种子库为空，请先「同步种子数据」'}</td></tr>`;
+    } else {
+      tb.innerHTML = state.items.map((it) => {
+        const sel = state.selection.has(it.btih);
+        return `<tr class="${sel ? 'sel' : ''}" data-btih="${it.btih}">
+          <td class="ck"><input type="checkbox" ${sel ? 'checked' : ''}></td>
+          <td class="name" title="${esc(it.name)}"><div class="n">${esc(it.name)}</div><div class="h">${it.btih}</div></td>
+          <td><span class="badge dg-${esc(it.danger)}">${esc(it.danger_label)}</span></td>
+          <td class="num">${it.seeders}</td>
+          <td class="num">${fmtGB(it.size_gb)}</td>
+          <td>${domainChips(it)}</td>
+          <td class="src" title="${esc(it.source)}">${esc(sourceName(it.source))}</td>
+          <td>${saveBadge(it)}</td>
+          <td class="stcell">${statusBadge(it)}</td>
+          <td class="num">${it.task ? fmtBytes(it.task.size) : '–'}</td>
+          <td class="time" title="${esc(it.task ? fmtTime(it.task.add_time) : '')}">${it.task ? ago(it.task.add_time) : '–'}</td>
+          <td><button class="btn tiny copy" data-magnet="${esc(it.magnet)}">复制磁力</button></td>
+        </tr>`;
+      }).join('');
+    }
+    updateSelInfo();
+  }
+  function updateSelInfo() {
+    const n = state.selection.size;
+    $('#sel-info').textContent = n ? `已选 ${n} 条` : '未选择';
+    $('#btn-submit').disabled = !n || state.busy;
+    $('#btn-export-sel').disabled = !n; $('#btn-copy').disabled = !n; $('#btn-clear').disabled = !n;
+    $('#ck-page').checked = state.items.length > 0 && state.items.every((it) => state.selection.has(it.btih));
+  }
+  function toggle(btih, on) { on ? state.selection.add(btih) : state.selection.delete(btih); }
+
+  // ---------- 同步 ----------
+  async function syncSaveanna() {
+    const b = $('#btn-sync-sa'); b.disabled = true; $('#sa-info').textContent = '同步中…';
+    try {
+      const r = await postJSON('/api/sync/saveanna', {});
+      await loadMeta(); await loadStats();
+      toast(`种子数据已同步：${r.count} 条`, 'ok');
+    } catch (e) { toast(e.message, 'error', 10000); renderSaInfo(); }
+    finally { b.disabled = false; }
+  }
+  async function sync115() {
+    state.busy = true; const b = $('#btn-sync-115'); b.disabled = true;
+    $('#s115-info').textContent = '拉取中…';
+    try {
+      const p = new URLSearchParams({ page_size: S.pageSize, max_pages: S.maxPages, auto: S.auto });
+      const r = await postJSON('/api/sync/115?' + p, {});
+      state.meta['115'] = r;
+      await Promise.all([loadMeta(), loadStats()]);
+      if (r.hint) toast(r.hint, 'warn', 10000);
+      await loadList();
+    } catch (e) { $('#s115-info').textContent = ''; toast(e.message, 'error', 10000); }
+    finally { state.busy = false; b.disabled = false; updateSelInfo(); }
+  }
+
+  // ---------- 保存目录 ----------
+  function saveDirId() { return state.meta.save_dir.configured ? state.meta.save_dir.wp_path_id : S.wpPathId; }
+  function saveDirName() {
+    const sd = state.meta.save_dir;
+    if (sd.configured) return `${sd.name ? sd.name + '（' + sd.wp_path_id + '）' : sd.wp_path_id} · 来自配置`;
+    return S.wpPathName ? `${S.wpPathName}（${S.wpPathId}）` : '未选择';
+  }
+  function renderSaveDir() {
+    const sd = state.meta.save_dir;
+    $('#save-dir').textContent = saveDirName();
+    $('#btn-pick-dir').hidden = sd.configured;
+    if (sd.configured && !sd.name) {
+      getJSON(`/api/folders?cid=${sd.wp_path_id}&limit=1`).then((d) => {
+        const last = d.path[d.path.length - 1];
+        sd.name = last ? last.name : '';
+        $('#save-dir').textContent = saveDirName();
+      }).catch(() => {});
+    }
+  }
+  async function openDirDialog() {
+    const d = state.dir;
+    if (!d.cid) d.cid = '0';
+    $('#dir-dialog').showModal();
+    $('#dir-filter').value = '';
+    await loadDir(S.wpPathId || '0');
+  }
+  function renderDirPath() {
+    const p = state.dir.path;
+    $('#dir-path').innerHTML = p.map((x) => `<button class="crumb" data-cid="${x.cid}">${esc(x.name || x.cid)}</button>`).join('<span class="sep">/</span>') || '根目录';
+  }
+  function renderDirList() {
+    const d = state.dir; const f = $('#dir-filter').value.trim().toLowerCase();
+    const items = f ? d.items.filter((x) => x.name.toLowerCase().includes(f)) : d.items;
+    $('#dir-list').innerHTML = items.length
+      ? items.map((x) => `<li><button class="dir-item" data-cid="${x.cid}" title="进入「${esc(x.name)}」">📁 ${esc(x.name)} <span class="h">${x.cid}</span></button></li>`).join('')
+      : `<li class="empty">${d.loading ? '加载中…' : '没有子目录'}</li>`;
+  }
+  async function loadDir(cid, more = false) {
+    const d = state.dir; d.loading = true; d.cid = String(cid);
+    if (!more) { d.items = []; d.count = 0; d.path = []; renderDirList(); }
+    $('#dir-info').textContent = '加载中…'; $('#dir-more').hidden = true;
+    try {
+      const r = await getJSON(`/api/folders?cid=${d.cid}&offset=${d.items.length}&limit=115`);
+      d.items = d.items.concat(r.items); d.count = r.count; d.path = r.path;
+      $('#dir-info').textContent = `当前目录 ${d.cid} · 显示 ${d.items.length} / ${d.count} 个子目录`;
+      $('#dir-more').hidden = d.items.length >= d.count;
+      $('#dir-up').disabled = d.cid === '0';
+      renderDirPath(); renderDirList();
+    } catch (e) { $('#dir-info').textContent = '加载失败：' + e.message; if (d.cid !== '0') loadDir('0'); }
+    finally { d.loading = false; }
+  }
+  function pickDir() {
+    const d = state.dir; const last = d.path[d.path.length - 1];
+    S.wpPathId = d.cid; S.wpPathName = last ? last.name : d.cid;
+    S.save(); renderSaveDir();
+    $('#dir-dialog').close();
+    toast(`保存目录已设为：${S.wpPathName}（${S.wpPathId}）`, 'ok');
+  }
+
+  // ---------- 提交 ----------
+  async function openSubmit() {
+    const ids = [...state.selection]; if (!ids.length) return;
+    if (!saveDirId()) { toast('请先选择保存目录', 'warn'); openDirDialog(); return; }
+    let pv;
+    try { pv = await postJSON('/api/submit/preview', { btih: ids }); } catch (e) { toast(e.message, 'error'); return; }
+    const total = pv.new + pv.retry; const L = state.meta.status_labels;
+    const skipped = Object.entries(pv.skipped).map(([k, v]) => `${L[k] || k} ${v}`).join('、') || '无';
+    const quota = num(state.meta['115'] && state.meta['115'].quota);
+    const warn = quota && total > quota ? `<div class="warnbox">⚠️ 本次将添加 ${total} 条，超过 115 离线配额剩余 ${quota} 条，超出的部分可能被 115 拒绝。</div>` : '';
+    const batches = Math.ceil(total / state.meta.limits.add_batch) + Math.ceil(pv.retry / state.meta.limits.add_batch);
+    $('#submit-summary').innerHTML = `
+      <ul class="kv">
+        <li><b>未提交</b> ${pv.new} 条 → 添加到保存目录</li>
+        <li><b>失败</b> ${pv.retry} 条 → 先删除任务，再重新添加</li>
+        <li><b>跳过</b> ${esc(skipped)}${pv.unknown ? `、不在种子库 ${pv.unknown}` : ''}</li>
+        <li><b>保存目录</b> ${esc(saveDirName())}</li>
+        <li><b>分批</b> 每 ${state.meta.limits.add_batch} 条一批，共约 ${batches} 步</li>
+      </ul>${warn}`;
+    $('#submit-progress').hidden = true; $('#submit-log').textContent = ''; $('#progress-fill').style.width = '0';
+    $('#submit-ok').hidden = false; $('#submit-cancel').textContent = '取消';
+    $('#submit-dialog').showModal();
+  }
+  async function runSubmit() {
+    const ids = [...state.selection];
+    $('#submit-ok').hidden = true; $('#submit-cancel').textContent = '后台继续';
+    $('#submit-progress').hidden = false;
+    state.busy = true; updateSelInfo();
+    const log = $('#submit-log');
+    try {
+      const r = await api('/api/submit', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ btih: ids, wp_path_id: saveDirId() }) });
+      const reader = r.body.getReader(); const dec = new TextDecoder(); let buf = '';
+      while (true) {
+        const { value, done } = await reader.read(); if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let i;
+        while ((i = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+          if (line) handleEvent(JSON.parse(line), log);
+        }
+      }
+    } catch (e) { log.textContent += `\n出错：${e.message}`; toast(e.message, 'error', 10000); }
+    finally {
+      state.busy = false; updateSelInfo(); $('#submit-cancel').textContent = '关闭';
+      loadMeta().then(() => Promise.all([loadStats(), loadList()])).catch(() => {});
+    }
+  }
+  function handleEvent(ev, log) {
+    const T = { submit: '新提交', retry: '失败重试', delete: '删除', add: '添加' };
+    if (ev.type === 'start') {
+      state.steps = ev.steps;
+      log.textContent += `开始：新提交 ${ev.new} 条，失败重试 ${ev.retry} 条，共 ${ev.steps} 步\n`;
+    } else if (ev.type === 'step') {
+      log.textContent += `[${ev.no}/${state.steps}] ${T[ev.kind]} · ${T[ev.step]} ${ev.count} 条 → ${ev.ok ? '成功' : '失败：' + ev.message}\n`;
+      $('#progress-fill').style.width = Math.round(ev.no / Math.max(1, state.steps) * 100) + '%';
+      log.scrollTop = log.scrollHeight;
+    } else if (ev.type === 'done') {
+      const s = ev.summary;
+      log.textContent += `\n完成：新增 ${s.added} 条，重试 ${s.retried} 条，删除失败 ${s.delete_failed} 条，添加失败 ${s.add_failed} 条${ev.sync_error ? '\n' + ev.sync_error : ''}\n`;
+      $('#progress-fill').style.width = '100%';
+      toast(`完成：新增 ${s.added}，重试 ${s.retried}，添加失败 ${s.add_failed}`, s.add_failed || s.delete_failed ? 'warn' : 'ok', 8000);
+    } else if (ev.type === 'error') {
+      log.textContent += `\n错误：${ev.message}\n`;
+      toast(ev.message, 'error', 10000);
+    }
+  }
+
+  // ---------- 导出 ----------
+  function exportFiltered() {
+    const a = document.createElement('a');
+    a.href = '/api/export?' + filterQS().toString();
+    a.download = `saveanna-${stamp()}.json`;
+    document.body.appendChild(a); a.click(); a.remove();
+  }
+  async function exportSelected() {
+    const ids = [...state.selection];
+    try {
+      const r = await api('/api/export', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ btih: ids }) });
+      downloadBlob(await r.blob(), `saveanna-selected-${stamp()}.json`);
+    } catch (e) { toast(e.message, 'error'); }
+  }
+
+  // ---------- 事件绑定 ----------
+  function bindUI() {
+    // 设置项
+    const inPageSize = $('#in-page-size'), inMaxPages = $('#in-max-pages'), inAuto = $('#in-auto');
+    inPageSize.value = S.pageSize; inMaxPages.value = S.maxPages; inAuto.checked = S.auto;
+    inMaxPages.disabled = S.auto;
+    const applySettings = () => {
+      S.pageSize = clampNum(inPageSize.value, ...state.meta.limits.page_size_range, 500);
+      S.maxPages = clampNum(inMaxPages.value, ...state.meta.limits.max_pages_range, 3);
+      S.auto = inAuto.checked; inMaxPages.disabled = S.auto;
+      S.save();
+      inPageSize.value = S.pageSize; inMaxPages.value = S.maxPages;
+    };
+    $('#in-table-size').value = String(S.tableSize);
+    if (![...$('#in-table-size').options].some((o) => o.value === String(S.tableSize))) $('#in-table-size').value = '100';
+    const applyTableSize = () => { S.tableSize = num($('#in-table-size').value) || 100; S.save(); reload(); };
+    $('#in-table-size').onchange = applyTableSize;
+    inPageSize.onchange = applySettings; inMaxPages.onchange = applySettings; inAuto.onchange = applySettings;
+    // 同步按钮
+    $('#btn-sync-sa').onclick = syncSaveanna;
+    $('#btn-sync-115').onclick = sync115;
+    $('#btn-pick-dir').onclick = openDirDialog;
+    // 筛选
+    $('#f-danger').onchange = (e) => { F.danger = e.target.value; reload(); };
+    $('#f-source').onchange = (e) => { F.source = e.target.value; reload(); };
+    $('#f-status').onchange = (e) => { F.status = e.target.value; reload(); };
+    $('#f-unsaved').onchange = (e) => { F.unsaved = e.target.checked; reload(); };
+    $('#f-sort').onchange = (e) => { F.sort = e.target.value; reload(); };
+    let qTimer;
+    $('#f-q').oninput = (e) => { clearTimeout(qTimer); qTimer = setTimeout(() => { F.q = e.target.value.trim(); reload(); }, 300); };
+    $('#btn-export').onclick = exportFiltered;
+    $('#btn-export-sel').onclick = exportSelected;
+    // 选择
+    $('#ck-page').onchange = (e) => { state.items.forEach((it) => toggle(it.btih, e.target.checked)); renderRows(); };
+    $('#rows').onchange = (e) => {
+      if (e.target.type !== 'checkbox') return;
+      const tr = e.target.closest('tr'); toggle(tr.dataset.btih, e.target.checked);
+      tr.classList.toggle('sel', e.target.checked); updateSelInfo();
+    };
+    $('#rows').onclick = (e) => {
+      const btn = e.target.closest('button.copy'); if (!btn) return;
+      navigator.clipboard.writeText(btn.dataset.magnet).then(() => toast('磁力链接已复制', 'ok', 2000)).catch(() => toast('复制失败', 'error'));
+    };
+    $('#btn-select-all').onclick = async () => {
+      try {
+        const d = await getJSON('/api/torrents/ids?' + filterQS());
+        d.ids.forEach((id) => state.selection.add(id));
+        renderRows(); toast(`已全选 ${d.count} 条`, 'ok', 3000);
+      } catch (e) { toast(e.message, 'error'); }
+    };
+    $('#btn-clear').onclick = () => { state.selection.clear(); renderRows(); };
+    $('#btn-copy').onclick = async () => {
+      const ids = [...state.selection];
+      // 选中项可能跨页，导出接口按 id 取完整记录以拿到磁力链接
+      const r = await api('/api/export', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ btih: ids }) });
+      let magnets = [];
+      try { magnets = (await r.json()).items.map((it) => it.magnet); } catch { }
+      navigator.clipboard.writeText(magnets.join('\n')).then(() => toast(`已复制 ${magnets.length} 条磁力链接`, 'ok')).catch(() => toast('复制失败', 'error'));
+    };
+    // 分页
+    $('#pg-prev').onclick = () => { if (state.page > 1) { state.page--; loadList(); } };
+    $('#pg-next').onclick = () => { if (state.page < state.pages) { state.page++; loadList(); } };
+    // 提交对话框
+    $('#btn-submit').onclick = openSubmit;
+    $('#submit-ok').onclick = runSubmit;
+    $('#submit-cancel').onclick = () => $('#submit-dialog').close();
+    $('#submit-dialog').addEventListener('cancel', (e) => { if (state.busy) e.preventDefault(); });
+    $('#submit-dialog').addEventListener('close', () => { if (!state.busy) { $('#submit-ok').hidden = false; } });
+    $('#dir-list').onclick = (e) => {
+      const b = e.target.closest('.dir-item'); if (!b) return;
+      loadDir(b.dataset.cid);
+    };
+    $('#dir-path').onclick = (e) => {
+      const b = e.target.closest('.crumb'); if (!b) return;
+      loadDir(b.dataset.cid);
+    };
+    $('#dir-more').onclick = () => loadDir(state.dir.cid, true);
+    $('#dir-up').onclick = () => { const p = state.dir.path; const up = p[p.length - 2]; loadDir(up ? up.cid : '0'); };
+    $('#dir-filter').oninput = () => renderDirList();
+    $('#dir-cancel').onclick = () => $('#dir-dialog').close();
+    $('#dir-pick').onclick = pickDir;
+  }
+
+  // ---------- 启动 ----------
+  async function init() {
+    bindUI();
+    try { await loadMeta(); } catch (e) { toast('加载失败：' + e.message + '（服务未启动？）', 'error', 15000); return; }
+    await Promise.all([loadStats(), loadList()]);
+  }
+  init();
+})();

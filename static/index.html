@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SaveAnna × 115 救援面板</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <h1>SaveAnna × 115</h1>
+    <span class="sub">死种 / 濒危种子 · 115 离线下载面板</span>
+  </div>
+  <div class="quota" title="115 离线下载配额，每次同步 115 任务后刷新">
+    <span class="quota-label">115 离线配额</span>
+    <b id="quota-left">–</b>
+    <span class="quota-total">/ <span id="quota-total">–</span></span>
+  </div>
+</header>
+
+<section class="toolbar">
+  <div class="group">
+    <button id="btn-sync-sa" class="btn">同步种子数据</button>
+    <span class="info" id="sa-info">加载中…</span>
+  </div>
+  <div class="group">
+    <button id="btn-sync-115" class="btn">获取 115 任务</button>
+    <label>每页 <input id="in-page-size" type="number" min="1" max="1000" step="1"> 条</label>
+    <label title="非自动模式下最多拉取的页数">最大页数 <input id="in-max-pages" type="number" min="1" max="50" step="1"></label>
+    <label class="chk" title="自动模式：逐页拉取，直到某一页没有 SaveAnna 任务为止（硬上限 50 页），忽略最大页数">
+      <input id="in-auto" type="checkbox"> 自动模式
+    </label>
+    <span class="info" id="s115-info"></span>
+  </div>
+  <div class="group">
+    <span class="label">保存目录</span>
+    <span id="save-dir" class="dir">–</span>
+    <button id="btn-pick-dir" class="btn small">选择目录</button>
+  </div>
+</section>
+
+<section class="stats" id="stats"></section>
+
+<section class="filters">
+  <div class="row">
+    <label>健康度 <select id="f-danger"></select></label>
+    <label>来源 <select id="f-source"></select></label>
+    <label>115 状态 <select id="f-status"></select></label>
+    <label class="chk"><input type="checkbox" id="f-unsaved"> 只看未保存</label>
+    <input id="f-q" type="search" placeholder="搜索名称 / 哈希">
+    <label>排序 <select id="f-sort">
+      <option value="default">默认（健康度 · 做种数）</option>
+      <option value="seeders">做种数 ↑</option>
+      <option value="size">大小 ↓</option>
+      <option value="name">名称</option>
+      <option value="status">115 状态</option>
+      <option value="add_time">115 添加时间 ↓</option>
+    </select></label>
+    <span class="spacer"></span>
+    <button id="btn-export" class="btn">导出 JSON</button>
+    <button id="btn-export-sel" class="btn" disabled>导出选中</button>
+  </div>
+  <div class="row">
+    <span class="label">领域</span>
+    <div class="chips" id="f-domains"></div>
+  </div>
+</section>
+
+<section class="selection">
+  <button id="btn-select-all" class="btn">全选筛选结果</button>
+  <span class="info" id="sel-info"></span>
+  <span class="spacer"></span>
+  <button id="btn-copy" class="btn">复制选中磁力</button>
+  <button id="btn-clear" class="btn">清空选择</button>
+  <button id="btn-submit" class="btn primary">提交选中到 115</button>
+</section>
+
+<div class="table-wrap">
+  <table>
+    <thead>
+      <tr>
+        <th class="ck"><input type="checkbox" id="ck-page" title="选中 / 取消本页"></th>
+        <th>名称</th>
+        <th>健康</th>
+        <th class="num">做种</th>
+        <th class="num">大小</th>
+        <th>领域</th>
+        <th>来源</th>
+        <th>保存</th>
+        <th>115 状态</th>
+        <th class="num">115 大小</th>
+        <th>添加时间</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody id="rows"></tbody>
+  </table>
+</div>
+
+<nav class="pager">
+  <span class="info" id="list-info"></span>
+  <span class="spacer"></span>
+  <label>每页 <select id="in-table-size">
+    <option>50</option><option>100</option><option>200</option><option>500</option>
+  </select></label>
+  <button id="pg-prev" class="btn">‹ 上一页</button>
+  <span id="pg-label"></span>
+  <button id="pg-next" class="btn">下一页 ›</button>
+</nav>
+
+<dialog id="submit-dialog">
+  <h2>提交到 115 离线下载</h2>
+  <div id="submit-summary"></div>
+  <div id="submit-progress" hidden>
+    <div class="progress"><div id="progress-fill"></div></div>
+    <pre id="submit-log"></pre>
+  </div>
+  <div class="actions">
+    <button id="submit-cancel" class="btn">取消</button>
+    <button id="submit-ok" class="btn primary">确认提交</button>
+  </div>
+</dialog>
+
+<dialog id="dir-dialog">
+  <h2>选择保存目录</h2>
+  <div class="breadcrumb" id="dir-path"></div>
+  <input id="dir-filter" type="search" placeholder="在已加载的目录中筛选…">
+  <ul class="dir-list" id="dir-list"></ul>
+  <div class="row">
+    <span class="info" id="dir-info"></span>
+    <span class="spacer"></span>
+    <button id="dir-more" class="btn small" hidden>加载更多</button>
+  </div>
+  <div class="actions">
+    <button id="dir-cancel" class="btn">取消</button>
+    <button id="dir-up" class="btn">上一级</button>
+    <button id="dir-pick" class="btn primary">选择此目录</button>
+  </div>
+</dialog>
+
+<div id="toasts"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

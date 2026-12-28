@@ -1,0 +1,13 @@
+# 密钥与个人数据，切勿提交
+115_cookie.txt
+all.txt
+anna.txt
+tasks.json
+task.txt
+
+# 运行时数据
+data/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
