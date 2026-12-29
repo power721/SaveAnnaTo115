@@ -145,6 +145,7 @@ def conn(tmp_path) -> sqlite3.Connection:
 def no_sleep(monkeypatch):
     monkeypatch.setattr(config, "PAGE_DELAY", 0)
     monkeypatch.setattr(config, "BATCH_DELAY", 0)
+    monkeypatch.setattr(config, "SHARE_DELAY", 0)
 
 
 @pytest.fixture

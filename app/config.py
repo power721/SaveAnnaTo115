@@ -54,6 +54,10 @@ SHARE_DURATION = -1  # -1 = 长期有效
 SHARE_LINK_BASE = "https://115cdn.com/s/"  # 分享链接 = 这个前缀 + 分享码（115 的 updateshare 响应里不给链接）
 SHARE_MAX_ERRORS = 30  # 创建分享失败这么多次就中止（整批失败会对半拆分重试，防止全局性错误无限拆下去）
 SHARE_LIST_MAX = 5000  # 刷新分享状态时最多翻阅多少条 115 分享记录
+# 115 对短时间内大量建分享会限制整个账号的分享（实测一天建了 136 个后被限制）：两次 share/send 之间至少隔
+# SHARE_DELAY 秒（含整批被拒后拆分重试的那几次），每天（本地日期）最多建 SHARE_DAILY_LIMIT 个
+SHARE_DELAY = float(_env("SAVEANNA_SHARE_DELAY", "10"))
+SHARE_DAILY_LIMIT = int(_env("SAVEANNA_SHARE_DAILY_LIMIT", "100"))
 
 # 默认保存目录（115 目录 id）；留空 = 115 默认离线目录。网页设置可覆盖。
 WP_PATH_ID = _env("SAVEANNA_WP_PATH_ID", "").strip()

@@ -582,6 +582,11 @@
     const X = share.mode === 'batch' ? (state.meta.excluded_labels || {}) : (state.meta.single_labels || {});
     return Object.entries(ex || {}).filter(([, v]) => v).map(([k, v]) => `${X[k] || k} ${v}`).join('、');
   };
+  // 今天的分享额度（预演接口都带 quota = {limit, used, left}）：每天最多建 limit 个，用完了明天再继续。
+  // want = 这次要建的个数，超过剩余额度时说明只会建一部分
+  const quotaLine = (q, want) => !q ? '' : q.left === 0
+    ? `<li><b>今日额度</b> 已建 ${q.used} / ${q.limit}，已用完，明天再继续</li>`
+    : `<li><b>今日额度</b> 已建 ${q.used} / ${q.limit}${want > q.left ? `，这次最多再建 ${q.left} 个，其余的明天继续` : ''}</li>`;
   function copyText(text, msg, kind = 'ok', ms = 3000) {
     navigator.clipboard.writeText(text).then(() => toast(msg, kind, ms)).catch(() => toast('复制失败', 'error'));
   }
@@ -617,6 +622,7 @@
             <li><b>含隐藏文件的分享</b> ${list || '无'}</li>
             <li><b>单独分享</b> ${pv.total} 个种子（每个种子各建一个分享链接）${pv.pending ? `，其中 ${pv.pending} 个还没有下载结果 id，开始时会先拉一遍 115 任务列表补上` : ''}</li>
             <li><b>跳过</b> ${esc(ex)}</li>
+            ${quotaLine(pv.quota, pv.total)}
           </ul>
           <p class="info">批量分享被标记「含隐藏文件」时看不出是哪个种子有问题：把每个种子各建一个单独分享，建完后到「分享链接」里点「刷新状态」，各自的标记就说明了问题。
           只有 1 个种子的分享不重建（被隐藏的就是它自己）。种子会改记到新的单独分享；<b>里面的种子全部重建成功后，原来的批量分享会在 115 上取消</b>（链接失效，文件不动），有失败则保留原分享。</p>`;
@@ -629,6 +635,7 @@
           <ul class="kv">
             <li><b>已选</b> ${pv.selected} 个 → <b>单独分享 ${pv.total} 个</b>（每个种子各建一个分享链接）${pv.pending ? `，其中 ${pv.pending} 个还没有下载结果 id，开始时会先拉一遍 115 任务列表补上` : ''}</li>
             <li><b>跳过</b> ${esc(ex)}</li>
+            ${quotaLine(pv.quota, pv.total)}
           </ul>
           <p class="info">按添加时间先后逐个创建，每个分享长期有效。用于批量分享被标记「含隐藏文件」时把种子拆出来：各自的分享再看标记，就知道是哪个种子有问题。
           种子会改记到新的单独分享；它们原来所在的「含隐藏文件」分享被拆空时，会在 115 上取消那个分享（链接失效，文件不动；有失败则保留）。建成的会从选中里移除，失败的保留选中。</p>`;
@@ -646,12 +653,14 @@
             <li><b>可分享</b> ${pv.total} 个种子（115 离线任务已完成且 100%，尚未分享）→ ${esc(desc)}</li>
             <li><b>不分享</b> ${esc(ex)}</li>
             ${groups ? `<li><b>分目录</b> ${groups}</li>` : ''}
+            ${quotaLine(pv.quota, sizes.length)}
           </ul>
           <p class="info">分享的是任务的下载结果（文件夹移动过也没关系），按添加时间先后分批，每个分享长期有效、每个最多 ${per} 个种子；
           新建后 115 要处理一段时间（「处理中」），状态不会自动更新，可在「分享链接」里点「刷新状态」查看。</p>`;
       }
       $('#share-options').hidden = false;
-      $('#share-ok').disabled = !share.preview.total;
+      // 今天的额度用完了就不能开始（quota 缺失 = 后端还是旧版，不拦）
+      $('#share-ok').disabled = !share.preview.total || !!(share.preview.quota && !share.preview.quota.left);
     } catch (e) {
       $('#share-summary').innerHTML = `<p class="warn">预演失败：${esc(e.message)}</p>`;
     }
@@ -703,10 +712,13 @@
       if ((ev.cancelled || []).length) log.textContent += `已取消原来的批量分享：${ev.cancelled.join('、')}\n`;
       (ev.kept || []).forEach((k) => { log.textContent += `原分享保留 ${k}\n`; });
       (ev.errors || []).forEach((e) => { log.textContent += `  ✗ ${e}\n`; });
+      // 今天建的分享到了每日上限、就此停下时带 notice（还剩多少没处理，明天再继续）
+      if (ev.notice) log.textContent += `${ev.notice}\n`;
       if ((ev.shares || []).length) log.textContent += '\n分享链接（提交给 SaveAnna 时，到「分享链接」里点「复制提交内容」，会带上每个分享包含的种子清单）：\n' + ev.shares.map((x) => x.link).join('\n') + '\n';
       $('#share-progress-fill').style.width = '100%';
       const cancelled = (ev.cancelled || []).length;
-      toast(`完成：创建 ${s.created} 个分享，覆盖 ${s.shared} 个种子，失败 ${s.failed} 个${cancelled ? `，取消原分享 ${cancelled} 个` : ''}${(ev.kept || []).length ? `，保留原分享 ${ev.kept.length} 个` : ''}`,
+      if (ev.notice) toast(ev.notice, 'warn', 12000);
+      else toast(`完成：创建 ${s.created} 个分享，覆盖 ${s.shared} 个种子，失败 ${s.failed} 个${cancelled ? `，取消原分享 ${cancelled} 个` : ''}${(ev.kept || []).length ? `，保留原分享 ${ev.kept.length} 个` : ''}`,
         s.failed || (ev.kept || []).length ? 'warn' : 'ok', 8000);
     } else if (ev.type === 'error') {
       log.textContent += `\n中止：${ev.message}\n`;

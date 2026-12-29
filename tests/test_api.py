@@ -17,6 +17,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "WP_PATH_ID", "")
     monkeypatch.setattr(config, "PAGE_DELAY", 0)
     monkeypatch.setattr(config, "BATCH_DELAY", 0)
+    monkeypatch.setattr(config, "SHARE_DELAY", 0)
     db.init_db()
     ids = hashes(4)
     with db.connect() as conn:
@@ -217,7 +218,7 @@ def test_share_single_endpoints(client):
     r = client.post("/api/shares/single/preview", json={"btih": [ids[0], ids[1], "0" * 40]})
     assert r.status_code == 200 and not fake.calls
     assert r.json() == {"selected": 3, "total": 1, "ready": 0, "pending": 1,
-                        "excluded": {"unknown": 1, "unfinished": 1}}
+                        "excluded": {"unknown": 1, "unfinished": 1}, "quota": {"limit": 100, "used": 0, "left": 100}}
     # 运行：先拉任务列表补 id，再为 ids[1] 建单独分享（重复 / 大写的 hash 只算一次）
     r = client.post("/api/shares/single", json={"btih": [ids[0], ids[1].upper(), ids[1]], "receive_code": "1a2b"})
     assert r.status_code == 200
@@ -258,7 +259,8 @@ def test_share_rebuild_endpoints(client):
                   (11, 1): {"tasks": [make_task(ids[1], fid="f1"), make_task(ids[2], fid="f2")], "count": 2, "page_count": 1}}
     r = client.post("/api/shares/rebuild/preview", json={})
     assert r.status_code == 200 and not fake.calls
-    assert r.json() == {"selected": 2, "total": 2, "ready": 0, "pending": 2, "excluded": {}, "shares": [{"share_code": "vio1", "count": 2}]}
+    assert r.json() == {"selected": 2, "total": 2, "ready": 0, "pending": 2, "excluded": {}, "shares": [{"share_code": "vio1", "count": 2}],
+                        "quota": {"limit": 100, "used": 0, "left": 100}}
     assert client.post("/api/shares/rebuild/preview", json={"share_code": "solo1"}).json()["total"] == 0
     assert client.post("/api/shares/rebuild/preview", json={"share_code": "nope"}).json()["total"] == 0
     assert client.post("/api/shares/rebuild/preview", json={"share_code": "x-y"}).status_code == 400

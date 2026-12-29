@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 
 import pytest
 
@@ -311,7 +312,7 @@ def test_share_stream_batches_records_and_events(conn, no_sleep):
     assert events[-1]["summary"] == {"created": 0, "shared": 0, "failed": 0} and len(client.sent) == 2
 
 
-def test_one_share_when_115_omits_link_and_code(conn):
+def test_one_share_when_115_omits_link_and_code(conn, no_sleep):
     """真实的 115：share/send 不一定回链接，updateshare 不回链接也不回显提取码（2026-12-29 实测，库里 71 条
     分享的链接、提取码全被冲成了空）。链接按分享码补；设了自定义提取码就以它为准，没设就保留 share/send 给的。"""
     class Bare115:
@@ -562,7 +563,7 @@ def test_rebuild_keeps_origin_when_not_everything_moved(conn, no_sleep):
     client.share_send = flaky_send
     events = list(services.rebuild_stream(conn, client))
     assert events[-1]["summary"]["failed"] == 1 and events[-1]["cancelled"] == []
-    assert events[-1]["kept"] == ["old1：还有 1 个种子没重建成功"] and ("share_cancel", "old1") not in client.calls
+    assert events[-1]["kept"] == ["old1：还有 1 个种子未重建"] and ("share_cancel", "old1") not in client.calls
     # old1 只剩 1 个种子，不再走「逐个重建」；用行上的「创建分享」把它拆出来
     assert services.preview_rebuild(conn)["total"] == 0
     client.share_send = real_send
@@ -594,7 +595,7 @@ def test_share_single_preview_only_reads_db_and_stream_resolves_pending(conn, no
     sel = [ids["ok"][0], ids["ok"][2], ids["sh"], ids["inv"], ids["inc"], ids["dl"], "0" * 40, ids["ok"][0].upper()]
     pv = services.preview_single(conn, sel)
     assert pv == {"selected": 7, "total": 3, "ready": 2, "pending": 1,
-                  "excluded": {"unknown": 1, "shared": 1, "unfinished": 2}}
+                  "excluded": {"unknown": 1, "shared": 1, "unfinished": 2}, "quota": {"limit": 100, "used": 0, "left": 100}}
     assert not client.calls  # 预演只看库
     events = list(services.share_single_stream(conn, client, sel, "1a2b"))
     progress = [e["message"] for e in events if e["type"] == "progress"]
@@ -682,6 +683,130 @@ def test_rebuild_keeps_origin_when_share_restricted(conn, no_sleep):
     assert ("share_cancel", "old1") not in client.calls
     items = dict(conn.execute("SELECT btih, share_code FROM share_items").fetchall())
     assert items[ids["ok"][0]] == "old1" and items[ids["sh"]] == "old1"
+
+
+def _fake_share_clock(monkeypatch) -> list[float]:
+    """SHARE_DELAY 设为 10 秒；sleep 不真等、只记录秒数（假时钟随之前进）。返回记录到的秒数。"""
+    clock, sleeps = [1000.0], []
+    monkeypatch.setattr(services, "_last_share_send", 0.0)
+    monkeypatch.setattr(config, "SHARE_DELAY", 10)
+    monkeypatch.setattr(services.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(services.time, "sleep", lambda s: (sleeps.append(s), clock.__setitem__(0, clock[0] + s)))
+    return sleeps
+
+
+def test_share_single_sends_are_paced(conn, no_sleep, monkeypatch):
+    """两次 share/send 之间至少隔 SHARE_DELAY 秒：第一次不用等；进度行标出要等多久。"""
+    sleeps = _fake_share_clock(monkeypatch)
+    ids, client = simple_share_setup(conn)
+    events = list(services.share_single_stream(conn, client, ids[:3]))
+    assert [s for s in sleeps if s] == [10, 10] and len(client.sent) == 3
+    progress = [e["message"] for e in events if e["type"] == "progress"]
+    assert progress[-2:] == [f"(2/3) n_{ids[1][:6]}（10 秒后创建）", f"(3/3) n_{ids[2][:6]}（10 秒后创建）"]
+    assert events[-1]["type"] == "done" and "notice" not in events[-1]
+
+
+def test_share_batch_sends_are_paced_including_split_retries(conn, no_sleep, monkeypatch):
+    """批量创建同样每次 send 前等够；整批被拒后拆分重试的几次也算。"""
+    sleeps = _fake_share_clock(monkeypatch)
+    _, client = simple_share_setup(conn)
+    real = client.share_send
+
+    def send(file_ids):  # 整批超限 → 拆成 2 + 3
+        if len(file_ids) > 3:
+            raise client115.ApiError115("share/send", "分享的文件数量超过上限")
+        return real(file_ids)
+    client.share_send = send
+    events = list(services.share_stream(conn, client, per_share=5))
+    assert [s for s in sleeps if s] == [10, 10]  # 3 次 send，中间等 2 次
+    assert events[-1]["summary"] == {"created": 2, "shared": 5, "failed": 0}
+    # 第一次 send 不用等，进度行不标
+    assert [e["message"] for e in events if e["type"] == "progress"][-1] == "创建第 1/1 个分享（5 个种子）…"
+
+
+def test_share_quota_counts_only_shares_created_today(conn, monkeypatch):
+    """额度按本地日期算：今天 0 点起建的（只数本工具的 shares 表）。"""
+    midnight = int(time.mktime((2026, 6, 15, 0, 0, 0, 0, 0, -1)))
+    noon = midnight + 12 * 3600
+    db.upsert_shares(conn, [{"share_code": c, "share_url": f"https://115cdn.com/s/{c}", "created_at": at}
+                            for c, at in (("y", midnight - 1), ("m", midnight), ("n", noon))])
+    assert services.share_quota(conn, noon) == {"limit": 100, "used": 2, "left": 98}  # 昨天 23:59:59 建的不算
+    monkeypatch.setattr(config, "SHARE_DAILY_LIMIT", 2)
+    assert services.share_quota(conn, noon) == {"limit": 2, "used": 2, "left": 0}
+
+
+def test_share_single_stops_at_daily_quota(conn, no_sleep, monkeypatch):
+    """今天的额度用完：发 share/send 之前就停下，done 事件带 notice 说明还剩多少没处理；之后再跑接着建。"""
+    ids, client = simple_share_setup(conn, 5)
+    monkeypatch.setattr(config, "SHARE_DAILY_LIMIT", 3)
+    events = list(services.share_single_stream(conn, client, ids))
+    done = events[-1]
+    assert done["type"] == "done" and done["summary"] == {"created": 3, "shared": 3, "failed": 0}
+    assert done["notice"] == "今天建的分享已到上限（每天 3 个），已停止，其余 2 个种子未处理；明天再继续"
+    assert len(client.sent) == 3  # 第 4 个没有发 share/send
+    assert services.share_quota(conn) == {"limit": 3, "used": 3, "left": 0}
+    assert services.preview_single(conn, ids)["quota"]["left"] == 0
+    # 额度已用完时再跑：一个都不发，直接说明
+    events = list(services.share_single_stream(conn, client, ids[3:]))
+    assert events[-1]["type"] == "done" and events[-1]["summary"]["created"] == 0 and len(client.sent) == 3
+    assert events[-1]["notice"].endswith("其余 2 个种子未处理；明天再继续")
+    # 第二天额度重置：剩下的照常建
+    monkeypatch.setattr(services, "shares_today", lambda c, now=None: 0)
+    events = list(services.share_single_stream(conn, client, ids[3:]))
+    assert events[-1]["summary"] == {"created": 2, "shared": 2, "failed": 0} and "notice" not in events[-1]
+    assert len(client.sent) == 5
+
+
+def test_rebuild_at_daily_quota_cancels_emptied_origins_and_keeps_the_rest(conn, no_sleep, monkeypatch):
+    """逐个重建时额度用完：已经拆空的原分享照样取消，还剩种子的保留并说明；没处理的明天继续。"""
+    ids, client = share_setup(conn)
+    rows = [(ids["ok"][0], "a0", 1700000000), (ids["sh"], "d0", 1700000001),
+            (ids["ok"][1], "a1", 1700000002), (ids["ok"][2], "a2", 1700000003)]
+    db.upsert_tasks(conn, [make_task(h, fid=f, add_time=t) for h, f, t in rows], 1)
+    db.upsert_share_items(conn, [{"btih": ids["ok"][0], "share_code": "old1", "cid": "a0", "name": "a"}], 1)
+    db.set_share_vio(conn, "old1", 1)  # old1：ok[0] + sh
+    db.upsert_shares(conn, [{"share_code": "old3", "share_url": "https://115cdn.com/s/old3", "share_state": 1,
+                             "created_at": 3}], created_at=3)
+    db.upsert_share_items(conn, [{"btih": ids["ok"][1], "share_code": "old3", "cid": "a1", "name": "b"},
+                                 {"btih": ids["ok"][2], "share_code": "old3", "cid": "a2", "name": "c"}], 1)
+    db.set_share_vio(conn, "old3", 1)
+    monkeypatch.setattr(config, "SHARE_DAILY_LIMIT", 2)
+    events = list(services.rebuild_stream(conn, client))
+    done = events[-1]
+    assert done["type"] == "done" and done["summary"] == {"created": 2, "shared": 2, "failed": 0}
+    assert done["notice"].endswith("其余 2 个种子未处理；明天再继续")
+    assert done["cancelled"] == ["old1"] and done["kept"] == ["old3：还有 2 个种子未重建"]
+    items = dict(conn.execute("SELECT btih, share_code FROM share_items").fetchall())
+    assert items[ids["ok"][1]] == "old3" and items[ids["ok"][2]] == "old3" and len(client.sent) == 2
+
+
+def test_share_stream_stops_at_daily_quota(conn, no_sleep, monkeypatch):
+    """批量创建：额度刚好用完时正常结束；预演里带今天的额度。"""
+    _, client = simple_share_setup(conn, 10)
+    monkeypatch.setattr(config, "SHARE_DAILY_LIMIT", 2)
+    events = list(services.share_stream(conn, client, per_share=5))  # 2 批
+    assert events[-1]["type"] == "done" and events[-1]["summary"] == {"created": 2, "shared": 10, "failed": 0}
+    assert "notice" not in events[-1]
+    assert services.share_preview(conn, client, per_share=5)["quota"] == {"limit": 2, "used": 2, "left": 0}
+
+
+def test_share_stream_quota_runs_out_mid_split(conn, no_sleep, monkeypatch):
+    """批量创建拆分到一半额度用完：已建的保留，没处理的按种子数说明。"""
+    _, client = simple_share_setup(conn)
+    real = client.share_send
+
+    def send(file_ids):  # 整批超限 → 拆成 2 + 3
+        if len(file_ids) > 3:
+            raise client115.ApiError115("share/send", "分享的文件数量超过上限")
+        return real(file_ids)
+    client.share_send = send
+    monkeypatch.setattr(config, "SHARE_DAILY_LIMIT", 1)
+    events = list(services.share_stream(conn, client, per_share=5))
+    done = events[-1]
+    assert [e["type"] for e in events][-2:] == ["progress", "done"]  # 建成的那个没来得及发 step 事件
+    assert done["summary"] == {"created": 1, "shared": 2, "failed": 0} and len(done["shares"]) == 1
+    assert done["notice"] == "今天建的分享已到上限（每天 1 个），已停止，其余 3 个种子未处理；明天再继续"
+    assert client.sent == [["a0", "a1"]]  # 拆出来的 3 个没有发 share/send
 
 
 def test_share_single_config_failure_aborts_and_login_expired_raises(conn, no_sleep):

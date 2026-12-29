@@ -370,6 +370,52 @@ def _restricted_abort(unit: str, left: int) -> str:
     return f"{RESTRICTED_TEXT}，已中止{rest}；请稍后再试，仍不行就联系 115 客服"
 
 
+class ShareQuotaExhausted(Exception):
+    """今天的分享额度（SHARE_DAILY_LIMIT）用完了，在发 share/send 之前拦下。"""
+
+
+def shares_today(conn: sqlite3.Connection, now: float | None = None) -> int:
+    """本工具今天（本地日期 0 点起）建了多少个分享：shares 表每行是一个建成的分享。"""
+    t = time.localtime(now if now is not None else time.time())
+    start = int(time.mktime((t.tm_year, t.tm_mon, t.tm_mday, 0, 0, 0, 0, 0, -1)))
+    return conn.execute("SELECT COUNT(*) FROM shares WHERE created_at >= ?", (start,)).fetchone()[0]
+
+
+def share_quota(conn: sqlite3.Connection, now: float | None = None) -> dict:
+    """今天的分享额度：limit 每天上限 / used 已建 / left 还能建。"""
+    used = shares_today(conn, now)
+    return {"limit": config.SHARE_DAILY_LIMIT, "used": used, "left": max(0, config.SHARE_DAILY_LIMIT - used)}
+
+
+def _quota_notice(left: int) -> str:
+    """额度用完、就此停下的提示。left = 没处理的种子数。"""
+    return (f"今天建的分享已到上限（每天 {config.SHARE_DAILY_LIMIT} 个），已停止，其余 {left} 个种子未处理；"
+            f"明天再继续")
+
+
+_last_share_send = 0.0  # 上一次 share/send 的时刻（monotonic）
+
+
+def _share_wait() -> float:
+    """离下一次 share/send 还要等几秒：两次之间至少隔 SHARE_DELAY 秒。"""
+    return max(0.0, config.SHARE_DELAY - (time.monotonic() - _last_share_send))
+
+
+def _pace_share_send() -> None:
+    """每次 share/send 之前调用：等够间隔再发（整批被拒后拆分重试的几次也算）。"""
+    global _last_share_send
+    wait = _share_wait()
+    if wait:
+        time.sleep(wait)
+    _last_share_send = time.monotonic()
+
+
+def _wait_suffix() -> str:
+    """进度行里标出还要等多久才创建（不用等就不标）。"""
+    wait = _share_wait()
+    return f"（{wait:g} 秒后创建）" if wait >= 1 else ""
+
+
 def share_link(url: str, receive_code: str) -> str:
     """带提取码的完整链接（115 会自动填充提取码）。"""
     return f"{url}?password={receive_code}" if receive_code else url
@@ -484,7 +530,8 @@ def share_preview(conn: sqlite3.Connection, client: client115.Client115,
     for g in groups.values():
         g["name"] = dir_name(client, g["wp_path_id"])
     return {"total": len(plan["candidates"]), "per_share": per_share, "batches": [len(b) for b in batches],
-            "groups": list(groups.values()), "excluded": plan["excluded"], "pages": plan["pages"]}
+            "groups": list(groups.values()), "excluded": plan["excluded"], "pages": plan["pages"],
+            "quota": share_quota(conn)}
 
 
 def _merge_share(record: dict, fields: dict) -> None:
@@ -499,9 +546,13 @@ def _one_share(conn: sqlite3.Connection, client: client115.Client115, items: lis
                receive_code: str) -> dict:
     """创建一个分享并入库：share/send → updateshare（长期 + 提取码）。
 
+    发之前先看今天的额度（用完了抛 ShareQuotaExhausted）、等够间隔；所有创建分享的路径都经过这里。
     新建的大分享 115 要处理很久，刚建完不去查状态：分享信息以这两个接口的响应为准，状态记为「处理中」，
     之后由用户手动「刷新状态」更新。
     """
+    if share_quota(conn)["left"] <= 0:
+        raise ShareQuotaExhausted()
+    _pace_share_send()
     now = int(time.time())
     sent = client.share_send([it.fid for it in items])
     code = str(sent.get("share_code") or "")
@@ -587,12 +638,15 @@ def _share(conn: sqlite3.Connection, client: client115.Client115, receive_code: 
         yield done()
         return
     for no, batch in enumerate(batches, 1):
-        if no > 1:
-            time.sleep(config.BATCH_DELAY)
-        yield {"type": "progress", "message": f"创建第 {no}/{len(batches)} 个分享（{len(batch)} 个种子）…"}
+        yield {"type": "progress",
+               "message": f"创建第 {no}/{len(batches)} 个分享（{len(batch)} 个种子）…" + _wait_suffix()}
         first = len(results["shares"])
         try:
             _share_batch(conn, client, batch, receive_code, results)
+        except ShareQuotaExhausted:  # 今天的额度用完了：停下并说明还剩多少没处理（这一批可能拆分后建了一部分）
+            shared = sum(s["count"] for s in results["shares"])
+            yield {**done(), "notice": _quota_notice(len(targets) - shared - len(results["failed"]))}
+            return
         except ShareConfigError as e:
             yield {"type": "step", "no": no, "count": e.record["count"], "ok": False,
                    "message": e.message, **_public_share(e.record)}
@@ -694,7 +748,7 @@ def preview_single(conn: sqlite3.Connection, btih_list: Iterable[str]) -> dict:
     plan = classify_singles(conn, btih_list)
     ready, pending = len(plan["targets"]), len(plan["pending"])
     return {"selected": plan["selected"], "total": ready + pending, "ready": ready, "pending": pending,
-            "excluded": {k: len(v) for k, v in plan["excluded"].items() if v}}
+            "excluded": {k: len(v) for k, v in plan["excluded"].items() if v}, "quota": share_quota(conn)}
 
 
 CANCELLED_STATE = (4, "已取消")  # 115 取消分享后的状态
@@ -719,7 +773,7 @@ def _cancel_origins(conn: sqlite3.Connection, client: client115.Client115, codes
     for code in sorted(set(codes)):
         left = conn.execute("SELECT COUNT(*) FROM share_items WHERE share_code = ?", (code,)).fetchone()[0]
         if left:
-            out["kept"].append(f"{code}：还有 {left} 个种子没重建成功")
+            out["kept"].append(f"{code}：还有 {left} 个种子未重建")
             continue
         try:
             client.share_cancel(code)
@@ -736,10 +790,11 @@ def _cancel_origins(conn: sqlite3.Connection, client: client115.Client115, codes
 def _share_single(conn: sqlite3.Connection, client: client115.Client115, btih_list: Iterable[str],
                   receive_code: str) -> Iterator[dict]:
     """为每个种子各建一个分享，产出事件流。单个被 115 拒绝只跳过它自己；登录失效、账号被限制分享、
-    失败次数超过 SHARE_MAX_ERRORS、或分享建成但设置失败时中止（已建成的保留）。
+    失败次数超过 SHARE_MAX_ERRORS、或分享建成但设置失败时中止（已建成的保留）；今天的分享额度用完时
+    干净地停下（done 事件带 notice）。
 
-    正常跑完后，这些种子原来所在的「含隐藏文件」分享如果被拆空了，就在 115 上取消（done 事件带
-    cancelled / kept）；中止时不取消。
+    正常跑完或额度用完停下时，这些种子原来所在的「含隐藏文件」分享如果被拆空了，就在 115 上取消
+    （done 事件带 cancelled / kept）；出错中止时不取消。
     """
     receive_code = (receive_code or "").strip()
     yield {"type": "progress", "message": "解析选中的种子…"}
@@ -765,11 +820,12 @@ def _share_single(conn: sqlite3.Connection, client: client115.Client115, btih_li
         return ev
 
     for no, t in enumerate(targets, 1):
-        if no > 1:
-            time.sleep(config.BATCH_DELAY)
-        yield {"type": "progress", "message": f"({no}/{len(targets)}) {t.name[:60]}"}
+        yield {"type": "progress", "message": f"({no}/{len(targets)}) {t.name[:60]}" + _wait_suffix()}
         try:
             record = _one_share(conn, client, [t], receive_code)
+        except ShareQuotaExhausted:  # 今天的额度用完了：拆空的原分享照样取消，其余的明天继续
+            yield {**done(cancel=True), "notice": _quota_notice(len(targets) - no + 1)}
+            return
         except ShareConfigError as e:
             results["shares"].append((t, e.record))
             yield {"type": "step", "no": no, "btih": t.btih, "name": t.name, "count": 1, "ok": False,
