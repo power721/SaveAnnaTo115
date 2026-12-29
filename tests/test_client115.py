@@ -150,10 +150,6 @@ def test_share_endpoints_request_shape(tmp_path):
             assert f["share_code"] == ["abc"] and f["share_duration"] == ["-1"] and f["format"] == ["json"]
             assert f["receive_code"] == ["1a2b"]
             return httpx.Response(200, json={"state": True, "data": {"share_code": "abc", "receive_code": "1a2b"}})
-        if request.url.path == "/share/shareinfo":
-            assert p == {"share_code": "abc"}
-            return httpx.Response(200, json={"state": True, "data": {
-                "share_code": "abc", "share_state": 1, "share_ex_time": "-1", "folder_count": "2"}})
         assert request.url.path == "/share/slist"
         assert p == {"offset": "0", "limit": "100", "show_cancel_share": "1", "share_state": "0"}
         return httpx.Response(200, json={"state": True, "count": 2, "list": [{"share_code": "a"}, {"share_code": "b"}]})
@@ -161,9 +157,6 @@ def test_share_endpoints_request_shape(tmp_path):
     c = make_client(tmp_path, handler)
     assert c.share_send(["11", "22", "33"])["share_code"] == "abc"
     assert c.share_update("abc", "1a2b")["receive_code"] == "1a2b"
-    info = c.share_info("abc")
-    assert info["share_code"] == "abc" and info["share_state"] == 1 and info["share_ex_time"] == -1
-    assert info["folder_count"] == 2 and info["share_state_text"] == ""
     d = c.share_list(0)
     assert d["count"] == 2 and [i["share_code"] for i in d["items"]] == ["a", "b"]
 
@@ -176,9 +169,24 @@ def test_share_edge_cases(tmp_path):
     # share/send 的响应里没有 share_code → 当作失败
     with pytest.raises(client115.ApiError115):
         make_client(tmp_path, lambda r: httpx.Response(200, json={"state": True, "data": {"foo": 1}})).share_send(["1"])
-    # shareinfo 没有 data
-    with pytest.raises(client115.ApiError115):
-        make_client(tmp_path, lambda r: httpx.Response(200, json={"state": True})).share_info("abc")
+
+
+def test_share_have_vio(tmp_path):
+    """share/snap 的 shareinfo.have_vio_file：1 含对匿名访客隐藏的文件，0 不含，没有这个字段 → -1。"""
+    def handler(request):
+        assert dict(request.url.params) == {"share_code": "abc", "cid": "0", "limit": "1", "offset": "0"}
+        assert request.headers["cookie"].startswith("UID=123_abc")
+        flag = FLAGS.pop(0)
+        return httpx.Response(200, json={"state": True, "data": {"shareinfo": {"have_vio_file": flag} if flag is not None else {},
+                                                                 "count": 0, "list": []}})
+    FLAGS = [1, "0", None]
+    c = make_client(tmp_path, handler)
+    assert [c.share_have_vio("abc") for _ in range(3)] == [1, 0, -1]
+    # 分享不存在 / 已失效：state=false → ApiError115
+    c2 = make_client(tmp_path, lambda r: httpx.Response(200, json={"state": False, "error": "链接不存在"}))
+    with pytest.raises(client115.ApiError115) as ei:
+        c2.share_have_vio("abc")
+    assert "链接不存在" in str(ei.value)
 
 
 def test_list_entries_requests_files_and_folders(tmp_path):

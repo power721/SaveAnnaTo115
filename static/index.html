@@ -72,7 +72,7 @@
     </select></label>
     <span class="spacer"></span>
     <button id="btn-claim" class="btn claim" title="导出 115 已 100% 下载完成的种子的磁力链接，用于 SaveAnna 批量认领">认领用磁力</button>
-    <button id="btn-share" class="btn share" title="把保存目录里 115 已 100% 下载完成、尚未分享的种子按批创建 115 分享链接（长期有效），并记录每个种子的分享状态">创建分享</button>
+    <button id="btn-share" class="btn share" title="把 115 离线任务里已 100% 下载完成、尚未分享的种子按批创建 115 分享链接（长期有效），并记录每个种子的分享状态">创建分享</button>
     <button id="btn-shares" class="btn" title="查看本工具创建的全部分享链接，刷新分享状态">分享链接</button>
     <button id="btn-export" class="btn">导出 JSON</button>
     <button id="btn-export-sel" class="btn" disabled>导出选中</button>
@@ -88,6 +88,7 @@
   <span class="info" id="sel-info"></span>
   <span class="spacer"></span>
   <button id="btn-copy" class="btn">复制选中磁力</button>
+  <button id="btn-share-one" class="btn share" title="为每个选中的种子各创建一个分享链接（长期有效）。用于批量分享被标记「含隐藏文件」时把种子逐个拆出来">逐个分享选中</button>
   <button id="btn-clear" class="btn">清空选择</button>
   <button id="btn-submit" class="btn primary">提交选中到 115</button>
 </section>
@@ -142,7 +143,8 @@
 <dialog id="claim-dialog">
   <h2>批量认领用磁力链接</h2>
   <p class="info">
-    粘贴到 SaveAnna「批量认领」输入框。只包含 115 状态为 <b>已完成且进度 100%</b> 的种子（已标记完成但进度不足 100% 的不计入），每行一条；
+    粘贴到 SaveAnna「批量认领」输入框。只包含这样的种子：115 状态为 <b>已完成且进度 100%</b>，并且<b>所在分享状态正常、不含对匿名访客隐藏的文件</b>
+    （在「分享链接」里点「刷新状态」读取标记；还没分享、或分享在处理中 / 含隐藏文件的都不计入），每行一条；
     每批最多 <span id="claim-batch-size">2000</span> 个，站点会自动跳过本账号已认领和重复的种子。
     认领后回到这里点「同步种子数据」刷新保存状态。
   </p>
@@ -158,13 +160,13 @@
 </dialog>
 
 <dialog id="share-dialog" class="wide">
-  <h2>创建 115 分享</h2>
-  <div id="share-summary"><p class="info">正在检查分享目录与 115 任务列表…</p></div>
+  <h2 id="share-title">创建 115 分享</h2>
+  <div id="share-summary"><p class="info">正在拉取 115 离线任务列表…</p></div>
   <div class="row" id="share-options" hidden>
     <label title="分享链接的提取码（4 位字母或数字）；留空则沿用 115 自动生成的">提取码
       <input id="share-code" maxlength="4" placeholder="自动" autocomplete="off">
     </label>
-    <label title="每个分享放多少个种子。115 限制单个分享的文件总数，一个种子最多 1000 个文件">每批
+    <label id="share-batch-label" title="每个分享放多少个种子。115 限制单个分享的文件总数，一个种子最多 1000 个文件">每批
       <input id="share-batch" type="number" min="1" max="100" step="1"> 个种子
     </label>
   </div>
@@ -181,15 +183,17 @@
 <dialog id="shares-dialog" class="wide">
   <h2>分享链接</h2>
   <p class="info">
-    提交给 SaveAnna「批量上传」时，用「复制提交内容」：每个分享一段，含链接、提取码和它包含的种子清单（info_hash + 115 上的种子文件夹名）。
+    状态只在点「刷新状态」时从 115 更新（大分享 115 要处理很久，不自动轮询）。刷新时会读取每个分享的「含隐藏文件」标记：115 会把判为违规的文件对匿名访客隐藏（你自己登录看是完整的），
+    这种分享里的种子别人下不全，<b>不能认领</b>，也不在提交内容里。
+    提交给 SaveAnna「批量上传」时，用「复制提交内容」：每个分享一段，含链接、提取码和它包含的种子清单（info_hash + 种子名）。
     本工具只创建分享链接，不会移动或重命名任何文件夹、文件。
   </p>
   <div class="row">
     <span class="info" id="shares-info"></span>
     <span class="spacer"></span>
-    <button id="shares-refresh" class="btn small" title="从 115 的分享列表刷新状态（处理中 / 正常 / 违规 / 已取消 / 已过期）">刷新状态</button>
-    <button id="shares-copy" class="btn small" title="每行一个「链接?password=提取码」，只复制有效分享的链接">复制全部链接</button>
-    <button id="shares-submit" class="btn small" title="复制全部有效分享的提交文本：链接、提取码、包含的种子清单">复制提交内容</button>
+    <button id="shares-refresh" class="btn small" title="从 115 刷新分享状态（处理中 / 正常 / 违规 / 已取消 / 已过期），并读取「含隐藏文件」标记">刷新状态</button>
+    <button id="shares-copy" class="btn small" title="每行一个「链接?password=提取码」，只复制可认领（正常且不含隐藏文件）的分享的链接">复制全部链接</button>
+    <button id="shares-submit" class="btn small" title="复制全部可认领分享的提交文本：链接、提取码、包含的种子清单">复制提交内容</button>
     <button id="shares-download" class="btn small" title="把提交文本存成 .txt">下载 .txt</button>
   </div>
   <ul class="share-list" id="shares-list"></ul>

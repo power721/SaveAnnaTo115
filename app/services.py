@@ -1,4 +1,4 @@
-"""业务服务：115 任务同步、提交（新提交 + 失败重试，流式事件）、链接分享。
+"""业务服务：115 任务同步、提交（新提交 + 失败重试，流式事件）、链接分享（分批 + 单个）。
 
 同步 / 提交 / 分享都持有进程级互斥锁，避免并发触发两次写操作。
 """
@@ -12,7 +12,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 from urllib.parse import quote, urlencode
 
 from . import client115, config, db
@@ -21,13 +21,13 @@ _lock = threading.Lock()
 
 
 class Busy(Exception):
-    """已有同步或提交操作在进行。"""
+    """已有同步、提交或分享操作在进行。"""
 
 
 @contextmanager
 def exclusive():
     if not _lock.acquire(blocking=False):
-        raise Busy("已有同步或提交操作正在进行，请等它完成后再试")
+        raise Busy("已有同步、提交或分享操作正在进行，请等它完成后再试")
     try:
         yield
     finally:
@@ -336,20 +336,19 @@ def _submit(conn: sqlite3.Connection, client: client115.Client115, btih_list: li
 
 # 115 的分享状态：0 处理中（新建后先审核）、1 正常；其余（4 已取消、6 违规、7 已过期）视为已失效
 SHARE_ACTIVE_STATES = (0, 1)
-EXCLUDED_LABEL = {
-    "shared": "已分享", "active": "下载中", "incomplete": "不完整",
-    "not_saveanna": "非 SaveAnna 下载", "unknown": "不在任务列表",
-}
+ACTIVE_DISPLAY = ("waiting", "downloading", "paused")
+EXCLUDED_LABEL = {"shared": "已分享", "active": "下载中", "incomplete": "不完整"}
 
 
 @dataclass
 class ShareTarget:
-    """一个可分享的种子：下载结果（115 文件 / 目录 id）及其任务信息。"""
+    """一个可分享的种子：离线任务的下载结果（115 文件 / 目录 id）及任务信息。"""
     btih: str
     name: str
     fid: str
     add_time: int
     size: int
+    wp_path_id: str = ""  # 任务保存到的目录：115 要求一个分享里的条目在同一目录，据此分组
 
 
 class ShareConfigError(Exception):
@@ -378,12 +377,12 @@ def _public_share(record: dict) -> dict:
             "receive_code": record["receive_code"], "state_text": record["share_state_text"]}
 
 
-def scan_share_dir(conn: sqlite3.Connection, client: client115.Client115, wp_path_id: str) -> Iterator[dict]:
-    """找出分享目录里可以分享的种子。只读 115（顺带把拉到的 SaveAnna 任务状态入库）。
+def scan_share_tasks(conn: sqlite3.Connection, client: client115.Client115) -> Iterator[dict]:
+    """从 115 离线任务里找出可以分享的种子。只读 115（顺带把拉到的 SaveAnna 任务状态入库）。
 
-    产出进度事件，用 return 返回结果。可分享 = info_hash 在种子库 ∧ 115 已完成且进度 100% ∧ 下载结果在
-    分享目录里 ∧ 当前没有有效的分享（已失效的可以重新分享）。目录里其它条目按原因计入 excluded；
-    已完成 100% 但下载结果不在目录里的 SaveAnna 种子计入 elsewhere。
+    产出进度事件，用 return 返回结果。可分享 = info_hash 在种子库 ∧ 115 已完成且进度 100% ∧ 有下载结果 id ∧
+    当前没有有效的分享（已失效的可以重新分享）。分享的是任务自己的下载结果 id（delete_file_id），文件夹移动过
+    也依然有效，所以不需要、也不会去列任何目录。
     """
     hashes = db.focused_hashes(conn)
     now = int(time.time())
@@ -391,19 +390,7 @@ def scan_share_dir(conn: sqlite3.Connection, client: client115.Client115, wp_pat
     def progress(msg: str) -> dict:
         return {"type": "progress", "message": msg}
 
-    yield progress(f"列出分享目录 {wp_path_id} …")
-    entries: dict[str, str] = {}
-    offset = 0
-    while True:
-        d = client.list_entries(wp_path_id, offset, 1150)
-        entries.update((it["cid"], it["name"]) for it in d["items"])
-        offset += len(d["items"])
-        if not d["items"] or offset >= d["count"]:
-            break
-    yield progress(f"分享目录共 {len(entries)} 项，拉取 115 任务列表…")
-
-    sa_by_fid: dict[str, dict] = {}  # SaveAnna 任务的下载结果 id → 任务
-    any_fid: set[str] = set()        # 所有任务（含个人下载）的下载结果 id
+    sa_tasks: list[dict] = []
     pages = 0
     for stat, label in ((12, "下载中"), (11, "成功")):
         page, page_count = 1, 0
@@ -413,12 +400,11 @@ def scan_share_dir(conn: sqlite3.Connection, client: client115.Client115, wp_pat
             d = client.list_tasks(page, config.DEFAULT_PAGE_SIZE, stat)
             rows = d.get("tasks") or []
             pages += 1
-            any_fid.update(fid for fid in map(_task_fid, rows) if fid)
             sa = [t for t in rows if str(t.get("info_hash") or "").lower() in hashes]
             db.upsert_tasks(conn, sa, now)
-            sa_by_fid.update((_task_fid(t), t) for t in sa if _task_fid(t))
+            sa_tasks.extend(sa)
             page_count = int(d.get("page_count") or 0)
-            yield progress(f"115「{label}」列表 {page}/{page_count or '?'} 页")
+            yield progress(f"115「{label}」任务列表 {page}/{page_count or '?'} 页")
             if not rows or (page_count and page >= page_count):
                 break
             page += 1
@@ -428,33 +414,46 @@ def scan_share_dir(conn: sqlite3.Connection, client: client115.Client115, wp_pat
         "WHERE s.share_state IN (?, ?)", SHARE_ACTIVE_STATES)}
     candidates: list[ShareTarget] = []
     excluded: dict[str, int] = dict.fromkeys(EXCLUDED_LABEL, 0)
-    elsewhere = 0
-    for fid, t in sa_by_fid.items():
-        finished = t.get("display_status") == "finished"
-        pct = float(t.get("percentDone") or 0)
-        if fid not in entries:
-            elsewhere += int(finished and pct >= 100)
+    for t in sa_tasks:
+        if t.get("display_status") in ACTIVE_DISPLAY:
+            excluded["active"] += 1
             continue
-        if not finished or pct < 100:
-            excluded["incomplete" if finished else "active"] += 1
-        elif str(t.get("info_hash") or "").lower() in shared:
+        if t.get("display_status") != "finished" or not _task_fid(t):
+            continue  # 失败 / 违规，或已完成却没有下载结果 id：无可分享
+        h = str(t.get("info_hash") or "").lower()
+        if float(t.get("percentDone") or 0) < 100:
+            excluded["incomplete"] += 1
+        elif h in shared:
             excluded["shared"] += 1
         else:
-            # 用 115 上实际的文件夹名（115 可能给重名项自动改名），与分享里看到的一致
-            candidates.append(ShareTarget(str(t.get("info_hash") or "").lower(), entries[fid], fid,
-                                          int(t.get("add_time") or 0), int(t.get("size") or 0)))
-    for cid in entries:
-        if cid not in sa_by_fid:
-            # 在 115 任务列表里但不是 SaveAnna 的磁力；或任务已删除 / 不是离线下载
-            excluded["not_saveanna" if cid in any_fid else "unknown"] += 1
+            candidates.append(ShareTarget(h, str(t.get("name") or ""), _task_fid(t),
+                                          int(t.get("add_time") or 0), int(t.get("size") or 0),
+                                          str(t.get("wp_path_id") or "")))
     # 按添加时间先后分批：先下载的先分享
     candidates.sort(key=lambda c: (c.add_time, c.btih))
-    return {"wp_path_id": wp_path_id, "dir_count": len(entries), "candidates": candidates,
-            "excluded": excluded, "elsewhere": elsewhere, "pages": pages}
+    return {"candidates": candidates, "excluded": excluded, "pages": pages}
 
 
-def _run_scan(conn: sqlite3.Connection, client: client115.Client115, wp_path_id: str) -> dict:
-    gen = scan_share_dir(conn, client, wp_path_id)
+def plan_batches(targets: list[ShareTarget], per_share: int) -> list[list[ShareTarget]]:
+    """按任务的保存目录分组（115 要求一个分享里的条目在同一目录），组内每 per_share 个一批。"""
+    groups: dict[str, list[ShareTarget]] = {}
+    for t in targets:
+        groups.setdefault(t.wp_path_id, []).append(t)
+    return [batch for items in groups.values() for batch in chunks(items, per_share)]
+
+
+def dir_name(client: client115.Client115, cid: str) -> str:
+    """目录名（取面包屑最后一节）；空目录 id = 115 默认离线目录。"""
+    if not cid:
+        return "115 默认离线目录"
+    try:
+        return client.folder_name(cid)
+    except (client115.ApiError115, client115.CookieError):
+        return cid
+
+
+def _run_scan(conn: sqlite3.Connection, client: client115.Client115) -> dict:
+    gen = scan_share_tasks(conn, client)
     while True:
         try:
             next(gen)
@@ -462,30 +461,41 @@ def _run_scan(conn: sqlite3.Connection, client: client115.Client115, wp_path_id:
             return e.value
 
 
-def share_preview(conn: sqlite3.Connection, client: client115.Client115, wp_path_id: str,
+def share_preview(conn: sqlite3.Connection, client: client115.Client115,
                   per_share: int = config.SHARE_BATCH) -> dict:
-    """预演：将创建多少个分享、每个多少个种子，以及目录里被排除的条目。不写 115。"""
+    """预演：将创建多少个分享、每个多少个种子、按目录怎么分组，以及被排除的任务。不写 115。"""
     per_share = config.clamp(int(per_share or config.SHARE_BATCH), *config.SHARE_BATCH_RANGE)
-    plan = _run_scan(conn, client, wp_path_id)
-    targets = plan["candidates"]
-    return {"wp_path_id": wp_path_id, "dir_count": plan["dir_count"], "total": len(targets),
-            "per_share": per_share, "batches": [len(c) for c in chunks(targets, per_share)],
-            "excluded": plan["excluded"], "elsewhere": plan["elsewhere"], "pages": plan["pages"]}
+    plan = _run_scan(conn, client)
+    batches = plan_batches(plan["candidates"], per_share)
+    groups: dict[str, dict] = {}
+    for b in batches:
+        g = groups.setdefault(b[0].wp_path_id, {"wp_path_id": b[0].wp_path_id, "count": 0, "shares": 0})
+        g["count"], g["shares"] = g["count"] + len(b), g["shares"] + 1
+    for g in groups.values():
+        g["name"] = dir_name(client, g["wp_path_id"])
+    return {"total": len(plan["candidates"]), "per_share": per_share, "batches": [len(b) for b in batches],
+            "groups": list(groups.values()), "excluded": plan["excluded"], "pages": plan["pages"]}
 
 
 def _one_share(conn: sqlite3.Connection, client: client115.Client115, items: list[ShareTarget],
-               receive_code: str, wp_path_id: str) -> dict:
-    """创建一个分享并入库：share/send → updateshare（长期 + 提取码）→ shareinfo 回读实际状态。"""
+               receive_code: str) -> dict:
+    """创建一个分享并入库：share/send → updateshare（长期 + 提取码）。
+
+    新建的大分享 115 要处理很久，刚建完不去查状态：分享信息以这两个接口的响应为准，状态记为「处理中」，
+    之后由用户手动「刷新状态」更新。
+    """
     now = int(time.time())
     sent = client.share_send([it.fid for it in items])
     code = str(sent.get("share_code") or "")
-    record = {**client115.share_fields(sent), "share_code": code, "wp_path_id": wp_path_id,
+    record = {**client115.share_fields(sent), "share_code": code, "wp_path_id": items[0].wp_path_id,
               "created_at": now, "count": len(items)}
     record["share_url"] = record["share_url"] or f"https://115cdn.com/s/{code}"
     rows = [{"btih": it.btih, "share_code": code, "cid": it.fid, "name": it.name} for it in items]
     try:
-        client.share_update(code, receive_code)
-        record.update(client.share_info(code))  # 状态、提取码、有效期以 115 回读的为准
+        record.update(client115.share_fields(client.share_update(code, receive_code)))
+        record["share_code"] = code
+        if not record["share_state_text"]:
+            record["share_state_text"] = "处理中" if record["share_state"] == 0 else record["share_state_text"]
     except (client115.ApiError115, client115.CookieError) as e:
         if isinstance(e, (client115.LoginExpired, client115.CookieError)):
             raise
@@ -499,14 +509,14 @@ def _one_share(conn: sqlite3.Connection, client: client115.Client115, items: lis
 
 
 def _share_batch(conn: sqlite3.Connection, client: client115.Client115, items: list[ShareTarget],
-                 receive_code: str, wp_path_id: str, results: dict) -> None:
+                 receive_code: str, results: dict) -> None:
     """为一个批次的种子创建分享，结果写进 results（shares / failed / errors / failures）。
 
     整批被 115 拒绝时对半拆分后重试：文件数超过上限的批次会被拆小，个别有问题的种子会被隔离成
     单个失败而不影响其余。登录失效，或失败次数超过 SHARE_MAX_ERRORS（次数上限、系统错误 ...）时中止。
     """
     try:
-        results["shares"].append(_one_share(conn, client, items, receive_code, wp_path_id))
+        results["shares"].append(_one_share(conn, client, items, receive_code))
     except (client115.ApiError115, client115.CookieError) as e:
         if isinstance(e, (client115.LoginExpired, client115.CookieError)):
             raise
@@ -519,28 +529,28 @@ def _share_batch(conn: sqlite3.Connection, client: client115.Client115, items: l
             results["errors"].append(f"{items[0].name[:60]}：{msg}")
             return
         half = len(items) // 2
-        _share_batch(conn, client, items[:half], receive_code, wp_path_id, results)
-        _share_batch(conn, client, items[half:], receive_code, wp_path_id, results)
+        _share_batch(conn, client, items[:half], receive_code, results)
+        _share_batch(conn, client, items[half:], receive_code, results)
 
 
-def share_stream(conn: sqlite3.Connection, client: client115.Client115, wp_path_id: str,
-                 receive_code: str = "", per_share: int = config.SHARE_BATCH) -> Iterator[dict]:
-    """为分享目录里可分享的种子分批创建 115 分享链接，以事件流形式产出进度。"""
+def share_stream(conn: sqlite3.Connection, client: client115.Client115, receive_code: str = "",
+                 per_share: int = config.SHARE_BATCH) -> Iterator[dict]:
+    """把离线任务里可分享的种子分批创建 115 分享链接，以事件流形式产出进度。"""
     with exclusive():
-        yield from _share(conn, client, wp_path_id, receive_code, per_share)
+        yield from _share(conn, client, receive_code, per_share)
 
 
-def _share(conn: sqlite3.Connection, client: client115.Client115, wp_path_id: str,
-           receive_code: str, per_share: int) -> Iterator[dict]:
+def _share(conn: sqlite3.Connection, client: client115.Client115, receive_code: str,
+           per_share: int) -> Iterator[dict]:
     receive_code = (receive_code or "").strip()
     per_share = config.clamp(int(per_share or config.SHARE_BATCH), *config.SHARE_BATCH_RANGE)
-    plan = yield from scan_share_dir(conn, client, wp_path_id)
+    plan = yield from scan_share_tasks(conn, client)
     targets = plan["candidates"]
-    batches = list(chunks(targets, per_share))
+    batches = plan_batches(targets, per_share)
     yield {"type": "start", "total": len(targets), "shares": len(batches), "per_share": per_share,
-           "dir_count": plan["dir_count"], "excluded": plan["excluded"], "elsewhere": plan["elsewhere"]}
+           "excluded": plan["excluded"]}
 
-    results: dict[str, list] = {"shares": [], "failed": [], "errors": [], "failures": 0}
+    results: dict[str, Any] = {"shares": [], "failed": [], "errors": [], "failures": 0}
 
     def done() -> dict:
         created = results["shares"]
@@ -559,7 +569,7 @@ def _share(conn: sqlite3.Connection, client: client115.Client115, wp_path_id: st
         yield {"type": "progress", "message": f"创建第 {no}/{len(batches)} 个分享（{len(batch)} 个种子）…"}
         first = len(results["shares"])
         try:
-            _share_batch(conn, client, batch, receive_code, wp_path_id, results)
+            _share_batch(conn, client, batch, receive_code, results)
         except ShareConfigError as e:
             yield {"type": "step", "no": no, "count": e.record["count"], "ok": False,
                    "message": e.message, **_public_share(e.record)}
@@ -575,12 +585,166 @@ def _share(conn: sqlite3.Connection, client: client115.Client115, wp_path_id: st
     yield done()
 
 
+SINGLE_EXCLUDED_LABEL = {"unknown": "不在种子里", "notask": "115 上没有离线任务", "unfinished": "未 100% 完成",
+                         "nofid": "没有下载结果 id", "shared": "已在有效分享中"}
+SINGLE_SQL = ("SELECT info_hash, name, display_status, percent_done, add_time, size, wp_path_id, file_id "
+              "FROM tasks WHERE info_hash IN (%s)")
+
+
+def _load_tasks(conn: sqlite3.Connection, hashes_: list[str]) -> dict[str, sqlite3.Row]:
+    rows = {}
+    for part in chunks(hashes_, 500):  # SQLite 对 IN 里 ? 的个数有上限
+        rows.update((r["info_hash"], r) for r in conn.execute(SINGLE_SQL % ",".join("?" * len(part)), part))
+    return rows
+
+
+def _classify_single(row: sqlite3.Row, targets: list, excluded: dict) -> bool:
+    """一条已入库的任务：未完成 → 跳过；已完成 100% 且有下载结果 id → 可单独分享。
+    返回 True = 已完成 100% 但还没有下载结果 id，要拉一遍任务列表才能判定。"""
+    if row["display_status"] != "finished" or float(row["percent_done"] or 0) < 100:
+        excluded.setdefault("unfinished", []).append(row["info_hash"])
+        return False
+    if not row["file_id"]:
+        return True
+    targets.append(ShareTarget(row["info_hash"], row["name"], str(row["file_id"]), int(row["add_time"] or 0),
+                               int(row["size"] or 0), str(row["wp_path_id"] or "")))
+    return False
+
+
+def classify_singles(conn: sqlite3.Connection, btih_list: Iterable[str]) -> dict:
+    """只看库，把要单独分享的种子分三类（不碰 115）。
+
+    targets：可直接分享；pending：已完成但库里还没有下载结果 id（或任务还没同步到库里），要拉一遍任务列表才能判定；
+    excluded：按原因跳过——不在种子里、未 100% 完成、已在有效（且不含隐藏文件）的分享里。
+    """
+    wanted = list(dict.fromkeys(str(h).strip().lower() for h in btih_list if str(h).strip()))
+    excluded: dict[str, list[str]] = {}
+    in_lib = set()
+    for part in chunks(wanted, 500):
+        in_lib.update(r[0] for r in conn.execute(
+            "SELECT btih FROM torrents WHERE btih IN (%s)" % ",".join("?" * len(part)), part))
+    excluded["unknown"] = [h for h in wanted if h not in in_lib]
+    todo = [h for h in wanted if h in in_lib]
+    # 已在有效分享里且分享没被标记「含隐藏文件」的不再单独分享（标记了的正是要拆出来的）
+    shared = set()
+    for part in chunks(todo, 500):
+        shared.update(r[0] for r in conn.execute(
+            "SELECT si.btih FROM share_items si JOIN shares s ON s.share_code = si.share_code "
+            "WHERE s.share_state IN (?, ?) AND s.have_vio <> 1 AND si.btih IN (%s)" % ",".join("?" * len(part)),
+            [*SHARE_ACTIVE_STATES, *part]))
+    excluded["shared"] = [h for h in todo if h in shared]
+    todo = [h for h in todo if h not in shared]
+    targets: list[ShareTarget] = []
+    pending: list[str] = []
+    rows = _load_tasks(conn, todo)
+    for h in todo:
+        row = rows.get(h)
+        if row is None or _classify_single(row, targets, excluded):
+            pending.append(h)
+    return {"targets": targets, "pending": pending, "excluded": excluded, "selected": len(wanted)}
+
+
+def resolve_singles(conn: sqlite3.Connection, client: client115.Client115, plan: dict) -> tuple[list, dict]:
+    """补上 pending 的判定：拉一遍 115 任务列表（只读，顺带把下载结果 id 入库）再看。按添加时间先后排列。"""
+    targets, excluded = list(plan["targets"]), {k: list(v) for k, v in plan["excluded"].items()}
+    if plan["pending"]:
+        _run_scan(conn, client)
+        rows = _load_tasks(conn, plan["pending"])
+        for h in plan["pending"]:
+            row = rows.get(h)
+            if row is None:
+                excluded.setdefault("notask", []).append(h)
+            elif _classify_single(row, targets, excluded):
+                excluded.setdefault("nofid", []).append(h)
+    targets.sort(key=lambda c: (c.add_time, c.btih))
+    return targets, excluded
+
+
+def preview_single(conn: sqlite3.Connection, btih_list: Iterable[str]) -> dict:
+    """预演（只读库，不碰 115）：选中的种子里多少个可单独分享、多少个跳过及原因。
+    pending 的要拉过任务列表才能判定，预演时先算进去。"""
+    plan = classify_singles(conn, btih_list)
+    ready, pending = len(plan["targets"]), len(plan["pending"])
+    return {"selected": plan["selected"], "total": ready + pending, "ready": ready, "pending": pending,
+            "excluded": {k: len(v) for k, v in plan["excluded"].items() if v}}
+
+
+def _share_single(conn: sqlite3.Connection, client: client115.Client115, btih_list: Iterable[str],
+                  receive_code: str) -> Iterator[dict]:
+    """为每个种子各建一个分享，产出事件流。单个被 115 拒绝只跳过它自己；登录失效、失败次数超过
+    SHARE_MAX_ERRORS、或分享建成但设置失败时中止（已建成的保留）。"""
+    receive_code = (receive_code or "").strip()
+    yield {"type": "progress", "message": "解析选中的种子…"}
+    plan = classify_singles(conn, btih_list)
+    if plan["pending"]:
+        yield {"type": "progress",
+               "message": f"正在拉取 115 任务列表补下载结果 id（{len(plan['pending'])} 个种子）…"}
+    targets, excluded = resolve_singles(conn, client, plan)
+    yield {"type": "start", "total": len(targets), "shares": len(targets), "per_share": 1,
+           "excluded": {k: len(v) for k, v in excluded.items() if v}}
+
+    results: dict[str, Any] = {"shares": [], "failed": [], "errors": [], "failures": 0}
+
+    def done() -> dict:
+        created = results["shares"]
+        return {"type": "done",
+                "summary": {"created": len(created), "shared": len(created), "failed": len(results["failed"])},
+                "errors": list(results["errors"]),
+                "shares": [{**_public_share(rec), "count": 1, "btih": t.btih, "name": t.name} for t, rec in created]}
+
+    for no, t in enumerate(targets, 1):
+        if no > 1:
+            time.sleep(config.BATCH_DELAY)
+        yield {"type": "progress", "message": f"({no}/{len(targets)}) {t.name[:60]}"}
+        try:
+            record = _one_share(conn, client, [t], receive_code)
+        except ShareConfigError as e:
+            results["shares"].append((t, e.record))
+            yield {"type": "step", "no": no, "btih": t.btih, "name": t.name, "count": 1, "ok": False,
+                   "message": e.message, **_public_share(e.record)}
+            yield {**done(), "type": "error", "message": e.message}
+            return
+        except (client115.ApiError115, client115.CookieError) as e:
+            if isinstance(e, (client115.LoginExpired, client115.CookieError)):
+                raise
+            msg = f"115 拒绝了这个种子的分享：{getattr(e, 'message', None) or e}"
+            results["failures"] += 1
+            results["failed"].append(t.btih)
+            results["errors"].append(f"{t.name[:60]}：{msg}")
+            yield {"type": "step", "no": no, "btih": t.btih, "name": t.name, "count": 1, "ok": False, "message": msg}
+            if results["failures"] > config.SHARE_MAX_ERRORS:
+                yield {**done(), "type": "error",
+                       "message": f"创建分享已失败 {results['failures']} 次，已中止（最后一次：{msg}）"}
+                return
+            continue
+        results["shares"].append((t, record))
+        yield {"type": "step", "no": no, "btih": t.btih, "name": t.name, "count": 1, "ok": True, "message": "",
+               **_public_share(record)}
+    yield done()
+
+
+def share_single_stream(conn: sqlite3.Connection, client: client115.Client115, btih_list: Iterable[str],
+                        receive_code: str = "") -> Iterator[dict]:
+    """为选中的每个种子各创建一个单独的分享（列表每行的「创建分享」和「逐个分享选中」共用）。
+
+    「含隐藏文件」是分享级的标记，看不出批里是哪个种子；把种子逐个单独分享，各自的标记就能说明问题。
+    种子在库里改记到新的单独分享；它原来所在的分享在 115 上不变（要取消得去 115 网页操作）。
+    """
+    with exclusive():
+        yield from _share_single(conn, client, btih_list, receive_code)
+
+
 def refresh_shares(conn: sqlite3.Connection, client: client115.Client115) -> dict:
-    """用 115 的分享列表刷新本工具创建的分享的状态（处理中 → 正常 / 违规 / 已取消 ...）。只读 115。"""
+    """用 115 刷新本工具创建的分享的状态（处理中 → 正常 / 违规 / 已取消 ...）。只读 115。
+
+    只在用户点「刷新状态」时调用：大分享 115 要处理很久，不做自动轮询。同时读取每个有效分享的
+    have_vio_file：115 会把判为违规的文件对匿名访客隐藏（本人登录看是完整的），这种分享里的种子
+    别人下不全，不能认领。
+    """
     known = {r[0] for r in conn.execute("SELECT share_code FROM shares")}
     if not known:
-        return {"total": 0, "updated": 0, "missing": 0}
-    now, seen, offset, total = int(time.time()), set(), 0, 0
+        return {"total": 0, "updated": 0, "missing": 0, "vio": 0}
+    now, seen, offset, total, vio = int(time.time()), set(), 0, 0, 0
     while True:
         d = client.share_list(offset)
         updates = [it for it in d["items"] if it["share_code"] in known]
@@ -590,4 +754,16 @@ def refresh_shares(conn: sqlite3.Connection, client: client115.Client115) -> dic
         total, offset = d["count"], offset + len(d["items"])
         if not d["items"] or offset >= total or offset >= config.SHARE_LIST_MAX:
             break
-    return {"total": total, "updated": len(seen), "missing": len(known - seen)}
+    for code in sorted(seen):
+        state = conn.execute("SELECT share_state FROM shares WHERE share_code = ?", (code,)).fetchone()[0]
+        if state not in SHARE_ACTIVE_STATES:
+            continue  # 已取消 / 违规 / 过期的分享无所谓隐藏文件
+        try:
+            have_vio = client.share_have_vio(code)
+        except (client115.ApiError115, client115.CookieError) as e:
+            if isinstance(e, (client115.LoginExpired, client115.CookieError)):
+                raise
+            continue  # 单个分享查不到标记就保留原值，不影响其它分享
+        vio += int(have_vio == 1)
+        db.set_share_vio(conn, code, have_vio, now)
+    return {"total": total, "updated": len(seen), "missing": len(known - seen), "vio": vio}

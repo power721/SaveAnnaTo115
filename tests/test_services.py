@@ -7,7 +7,7 @@ import json
 import pytest
 
 from app import client115, config, db, services
-from tests.conftest import Fake115, entry, hashes, make_task, make_torrent
+from tests.conftest import Fake115, hashes, make_task, make_torrent
 
 
 def page(tasks, count=None, page_count=None, quota=100):
@@ -230,17 +230,17 @@ def test_exclusive_lock_rejects_concurrent_run(conn):
         with pytest.raises(services.Busy):
             list(services.submit_stream(conn, Fake115(), ["a" * 40], "1"))
         with pytest.raises(services.Busy):
-            list(services.share_stream(conn, Fake115(), "1"))
+            list(services.share_stream(conn, Fake115()))
 
 
 # ---- 链接分享 ----
 
 def share_setup(conn):
-    """分享目录里：3 个可分享、1 个下载中、1 个不完整、1 个已在有效分享里、1 个所在分享已失效、
-    1 个个人下载、1 个不在任务列表；目录外还有 1 个已完成 100% 的种子。"""
+    """115 任务：3 个可分享、1 个下载中、1 个不完整、1 个已在有效分享里、1 个所在分享已失效（可重新分享）、
+    1 个失败；另有个人下载。没有目录列表：分享对象全部来自任务。"""
     ok = hashes(3, prefix="a")
-    dl, inc, sh, inv, out, personal = "b" * 40, "c" * 40, "d" * 40, "e" * 40, "f" * 40, "9" * 40
-    db.replace_torrents(conn, [make_torrent(h) for h in ok + [dl, inc, sh, inv, out]], 1)
+    dl, inc, sh, inv, failed, personal = "b" * 40, "c" * 40, "d" * 40, "e" * 40, "8" * 40, "9" * 40
+    db.replace_torrents(conn, [make_torrent(h) for h in ok + [dl, inc, sh, inv, failed]], 1)
     db.upsert_shares(conn, [
         {"share_code": "old1", "share_url": "https://115cdn.com/s/old1", "receive_code": "1111",
          "share_state": 1, "share_state_text": "正常", "created_at": 1},
@@ -250,63 +250,88 @@ def share_setup(conn):
                                  {"btih": inv, "share_code": "old2", "cid": "e0", "name": "e"}], 1)
     finished = [make_task(ok[i], fid=f"a{i}", add_time=1700000000 + i) for i in range(3)] + [
         make_task(inc, fid="c0", percent=99), make_task(sh, fid="d0"), make_task(inv, fid="e0", add_time=1700000010),
-        make_task(out, fid="f0"), make_task(personal, fid="90")]
+        make_task(failed, display="failed"), make_task(personal, fid="90")]
     client = Fake115({
-        (12, 1): page([make_task(dl, display="downloading", fid="b0")], count=1, page_count=1),
+        (12, 1): page([make_task(dl, display="downloading", fid="b0"), make_task("7" * 40, display="downloading")],
+                      count=2, page_count=1),
         (11, 1): page(finished, count=len(finished), page_count=1),
-    }, dir_items=[entry(f"a{i}") for i in range(3)] + [entry(x) for x in ("b0", "c0", "d0", "e0", "90", "zz")])
-    return {"ok": ok, "dl": dl, "inc": inc, "sh": sh, "inv": inv, "out": out}, client
+    })
+    return {"ok": ok, "dl": dl, "inc": inc, "sh": sh, "inv": inv, "failed": failed}, client
 
 
-def test_share_preview_classifies_and_writes_nothing_to_115(conn, no_sleep):
+def test_share_preview_comes_from_tasks_and_writes_nothing_to_115(conn, no_sleep):
     ids, client = share_setup(conn)
-    pv = services.share_preview(conn, client, "100", per_share=3)
-    assert pv["wp_path_id"] == "100" and pv["dir_count"] == 9 and pv["pages"] == 2
-    # 3 个可分享 + 所在分享已失效的 e（可重新分享）
-    assert pv["total"] == 4 and pv["batches"] == [3, 1]
-    assert pv["excluded"] == {"shared": 1, "active": 1, "incomplete": 1, "not_saveanna": 1, "unknown": 1}
-    assert pv["elsewhere"] == 1
+    pv = services.share_preview(conn, client, per_share=3)
+    # 可分享 = 已完成 100% 且未分享：a0/a1/a2 + 所在分享已失效的 e
+    assert (pv["total"], pv["batches"], pv["pages"]) == (4, [3, 1], 2)
+    assert pv["excluded"] == {"shared": 1, "active": 1, "incomplete": 1}
+    assert pv["groups"] == [{"wp_path_id": "100", "count": 4, "shares": 2, "name": "目标"}]
     assert not client.sent  # 预演不创建分享
-    # 顺带把拉到的 SaveAnna 任务状态入库（下载中 1 条 + 成功 5 条），个人下载不入库
+    # 只拉了任务列表（下载中 + 成功各 1 页）和一次目录名查询，没有列任何目录的条目
+    assert [(c[1], c[3]) for c in client.calls if c[0] == "list_tasks"] == [(1, 12), (1, 11)]
+    assert [c for c in client.calls if c[0] == "folder_name"] == [("folder_name", "100")]
+    # 顺带把拉到的 SaveAnna 任务状态入库，个人下载不入库
     rows = {r[0] for r in conn.execute("SELECT info_hash FROM tasks")}
-    assert rows == set(ids["ok"]) | {ids["dl"], ids["inc"], ids["sh"], ids["inv"], ids["out"]}
+    assert rows == set(ids["ok"]) | {ids["dl"], ids["inc"], ids["sh"], ids["inv"], ids["failed"]}
 
 
 def test_share_stream_batches_records_and_events(conn, no_sleep):
     ids, client = share_setup(conn)
-    events = list(services.share_stream(conn, client, "100", receive_code="1a2b", per_share=3))
+    events = list(services.share_stream(conn, client, receive_code="1a2b", per_share=3))
     kinds = [e["type"] for e in events]
     assert kinds[0] == "progress" and "start" in kinds and kinds[-1] == "done"
     start = next(e for e in events if e["type"] == "start")
-    assert (start["total"], start["shares"], start["per_share"], start["excluded"]["shared"], start["elsewhere"]) == (4, 2, 3, 1, 1)
+    assert (start["total"], start["shares"], start["per_share"], start["excluded"]["shared"]) == (4, 2, 3, 1)
     steps = [e for e in events if e["type"] == "step"]
     assert [s["count"] for s in steps] == [3, 1] and all(s["ok"] for s in steps)
     assert steps[0]["link"] == "https://115cdn.com/s/code1?password=1a2b" and steps[0]["state_text"] == "处理中"
-    # 按添加时间先后分批：先下载的 a0/a1/a2 一个分享，e 单独一个
+    # 按添加时间先后分批：先下载的 a0/a1/a2 一个分享，e 单独一个；分享的是任务的下载结果 id
     assert client.sent == [["a0", "a1", "a2"], ["e0"]]
     assert [(c[1], c[2], c[3]) for c in client.calls if c[0] == "share_update"] == [("code1", "1a2b", -1), ("code2", "1a2b", -1)]
-    # 每个分享创建后回读一次实际状态
-    assert [c[1] for c in client.calls if c[0] == "share_info"] == ["code1", "code2"]
+    # 大分享 115 处理很久：建完不回读状态，只用了任务列表、创建、修改三类接口
+    assert {c[0] for c in client.calls} == {"list_tasks", "share_send", "share_update"}
     done = events[-1]
     assert done["summary"] == {"created": 2, "shared": 4, "failed": 0} and done["errors"] == []
     assert [(s["share_code"], s["count"]) for s in done["shares"]] == [("code1", 3), ("code2", 1)]
     rows = conn.execute("SELECT share_code, receive_code, share_state, share_state_text, wp_path_id, created_at "
                         "FROM shares WHERE share_code LIKE 'code%' ORDER BY share_code").fetchall()
-    assert [(r[0], r[1], r[2], r[3], r[4]) for r in rows] == [("code1", "1a2b", 0, "处理中", "100"), ("code2", "1a2b", 0, "处理中", "100")]
+    assert [(r[0], r[1], r[2], r[3], r[4]) for r in rows] == [
+        ("code1", "1a2b", 0, "处理中", "100"), ("code2", "1a2b", 0, "处理中", "100")]
     assert all(r[5] > 0 for r in rows)
     items = {r[0]: r[1] for r in conn.execute("SELECT btih, share_code FROM share_items")}
     assert items == {ids["ok"][0]: "code1", ids["ok"][1]: "code1", ids["ok"][2]: "code1",
                      ids["sh"]: "old1", ids["inv"]: "code2"}  # e 的记录从已失效的 old2 改到新的 code2
+    assert conn.execute("SELECT name FROM share_items WHERE btih = ?", (ids["ok"][0],)).fetchone()[0] == f"n_{ids['ok'][0][:6]}"
     # 再跑一次：都已在有效分享里，没有可分享的
-    events = list(services.share_stream(conn, client, "100"))
+    events = list(services.share_stream(conn, client))
     assert events[-1]["summary"] == {"created": 0, "shared": 0, "failed": 0} and len(client.sent) == 2
+
+
+def test_share_groups_by_task_save_dir(conn, no_sleep):
+    """115 要求一个分享里的条目在同一目录：按任务的保存目录分组，组内按添加时间先后分批。"""
+    ids = hashes(5, prefix="a")
+    db.replace_torrents(conn, [make_torrent(h) for h in ids], 1)
+    tasks = [make_task(ids[0], fid="a0", wp_path_id="200", add_time=1700000000),
+             make_task(ids[1], fid="a1", add_time=1700000003),
+             make_task(ids[2], fid="a2", add_time=1700000001),
+             make_task(ids[3], fid="a3", add_time=1700000002),
+             make_task(ids[4], fid="a4", wp_path_id="", add_time=1700000004)]
+    client = Fake115({(12, 1): page([]), (11, 1): page(tasks)})
+    pv = services.share_preview(conn, client, per_share=2)
+    assert pv["batches"] == [1, 2, 1, 1]
+    assert [(g["wp_path_id"], g["count"], g["shares"], g["name"]) for g in pv["groups"]] == [
+        ("200", 1, 1, "目标"), ("100", 3, 2, "目标"), ("", 1, 1, "115 默认离线目录")]
+    list(services.share_stream(conn, client, per_share=2))
+    assert client.sent == [["a0"], ["a2", "a3"], ["a1"], ["a4"]]
+    rows = {r[0]: r[1] for r in conn.execute("SELECT share_code, wp_path_id FROM shares")}
+    assert rows == {"code1": "200", "code2": "100", "code3": "100", "code4": ""}
 
 
 def simple_share_setup(conn, n=5):
     ids = hashes(n, prefix="a")
     db.replace_torrents(conn, [make_torrent(h) for h in ids], 1)
     tasks = [make_task(h, fid=f"a{i}") for i, h in enumerate(ids)]
-    return ids, Fake115({(12, 1): page([]), (11, 1): page(tasks)}, dir_items=[entry(f"a{i}") for i in range(n)])
+    return ids, Fake115({(12, 1): page([]), (11, 1): page(tasks)})
 
 
 def test_share_stream_splits_batch_on_file_limit(conn, no_sleep):
@@ -319,7 +344,7 @@ def test_share_stream_splits_batch_on_file_limit(conn, no_sleep):
             raise client115.ApiError115("share/send", "分享的文件数量超过上限")
         return real(file_ids)
     client.share_send = send
-    events = list(services.share_stream(conn, client, "100", per_share=5))
+    events = list(services.share_stream(conn, client, per_share=5))
     steps = [e for e in events if e["type"] == "step"]
     assert [(s["count"], s["ok"]) for s in steps] == [(2, True), (1, True), (2, True)]
     assert client.sent == [["a0", "a1"], ["a2"], ["a3", "a4"]]
@@ -335,7 +360,7 @@ def test_share_stream_skips_single_bad_seed_and_continues(conn, no_sleep):
             raise client115.ApiError115("share/send", "文件违规")
         return real(file_ids)
     client.share_send = send
-    events = list(services.share_stream(conn, client, "100", per_share=1))
+    events = list(services.share_stream(conn, client, per_share=1))
     done = events[-1]
     assert done["type"] == "done" and done["summary"] == {"created": 4, "shared": 4, "failed": 1}
     assert len(done["errors"]) == 1 and done["errors"][0].endswith("：文件违规")
@@ -352,7 +377,7 @@ def test_share_stream_splits_single_bad_seed_out_of_batch(conn, no_sleep):
             raise client115.ApiError115("share/send", "文件包含违规内容")
         return real(file_ids)
     client.share_send = send
-    events = list(services.share_stream(conn, client, "100", per_share=4))
+    events = list(services.share_stream(conn, client, per_share=4))
     done = events[-1]
     assert done["type"] == "done" and done["summary"] == {"created": 2, "shared": 3, "failed": 1}
     assert client.sent == [["a0", "a1"], ["a3"]]
@@ -363,17 +388,17 @@ def test_share_stream_aborts_when_failures_exceed_budget(conn, no_sleep, monkeyp
     _, client = simple_share_setup(conn)
     client.fail["share_send"] = client115.ApiError115("share/send", "系统繁忙")
     monkeypatch.setattr(config, "SHARE_MAX_ERRORS", 2)
-    events = list(services.share_stream(conn, client, "100", per_share=5))
+    events = list(services.share_stream(conn, client, per_share=5))
     assert events[-1]["type"] == "error" and "已失败 3 次" in events[-1]["message"] and "系统繁忙" in events[-1]["message"]
     assert events[-2]["ok"] is False and events[-1]["summary"] == {"created": 0, "shared": 0, "failed": 0}
     assert conn.execute("SELECT COUNT(*) FROM shares").fetchone()[0] == 0
     # 预算之内：拆到单个后每个都失败，照样跑完并逐个记录
     monkeypatch.setattr(config, "SHARE_MAX_ERRORS", 30)
-    events = list(services.share_stream(conn, client, "100", per_share=5))
+    events = list(services.share_stream(conn, client, per_share=5))
     assert events[-1]["type"] == "done" and events[-1]["summary"]["failed"] == 5 and len(events[-1]["errors"]) == 5
     # 登录失效：立即中止，不拆分
     client.fail["share_send"] = client115.LoginExpired("share/send", "Cookie 已失效")
-    events = list(services.share_stream(conn, client, "100"))
+    events = list(services.share_stream(conn, client))
     assert events[-1]["type"] == "error" and "Cookie" in events[-1]["message"]
     # 三次运行的 share_send 调用数：预算 2 时 3 次（5 → 2 → 1）；预算 30 时 5 个种子完全拆开共 9 次；登录失效 1 次
     assert len([c for c in client.calls if c[0] == "share_send"]) == 3 + 9 + 1
@@ -383,24 +408,139 @@ def test_share_stream_config_failure_keeps_created_share(conn, no_sleep):
     """分享建成了但设置长期 / 提取码失败：照样入库并中止，提示去 115 网页调整。"""
     _, client = simple_share_setup(conn, 2)
     client.fail["share_update"] = client115.ApiError115("share/updateshare", "提取码不合法")
-    events = list(services.share_stream(conn, client, "100", receive_code="!!!!"))
+    events = list(services.share_stream(conn, client, receive_code="!!!!"))
     assert events[-1]["type"] == "error" and "已创建，但设置为长期 / 提取码失败" in events[-1]["message"]
     step = events[-2]
     assert step["ok"] is False and step["share_code"] == "code1" and step["count"] == 2
-    rows = conn.execute("SELECT share_code, receive_code FROM shares").fetchall()
-    assert [tuple(r) for r in rows] == [("code1", "sys0")]  # 提取码还是 115 自动生成的
+    rows = conn.execute("SELECT share_code, receive_code, share_state_text FROM shares").fetchall()
+    assert [tuple(r) for r in rows] == [("code1", "sys0", "")]  # 提取码还是 115 生成的；状态未知，等刷新
     assert conn.execute("SELECT COUNT(*) FROM share_items").fetchone()[0] == 2
-    assert not any(c[0] == "share_info" for c in client.calls)
 
 
-def test_share_stream_requires_nothing_when_dir_has_no_candidates(conn, no_sleep):
-    client = Fake115({(12, 1): page([]), (11, 1): page([])}, dir_items=[entry("zz")])
-    events = list(services.share_stream(conn, client, "100"))
+def test_share_stream_requires_nothing_when_nothing_finished(conn, no_sleep):
+    client = Fake115({(12, 1): page([]), (11, 1): page([])})
+    events = list(services.share_stream(conn, client))
     assert [e["type"] for e in events][-2:] == ["start", "done"]
     assert events[-1]["summary"] == {"created": 0, "shared": 0, "failed": 0}
 
 
-def test_refresh_shares_updates_only_own_shares(conn):
+def test_share_single_stream_creates_one_share_per_torrent(conn, no_sleep):
+    """逐个单独分享：每个种子各建一个分享（一次只发一个下载结果 id），用库里记的 id，不拉任务列表。"""
+    ids, client = share_setup(conn)
+    db.upsert_tasks(conn, [make_task(h, fid=f"f{i}", add_time=1700000000 + i) for i, h in enumerate(ids["ok"][:2])]
+                    + [make_task(ids["sh"], fid="d0", add_time=1700000005)], 1)
+    db.set_share_vio(conn, "old1", 1)  # sh 所在的批量分享含隐藏文件：正是要拆出来的
+    sel = [ids["ok"][1], ids["sh"], ids["ok"][0], ids["ok"][0].upper()]
+    events = list(services.share_single_stream(conn, client, sel, "1a2b"))
+    assert [e["type"] for e in events] == ["progress", "start"] + ["progress", "step"] * 3 + ["done"]
+    start = events[1]
+    assert (start["total"], start["shares"], start["per_share"], start["excluded"]) == (3, 3, 1, {})
+    steps = [e for e in events if e["type"] == "step"]
+    assert [(s["btih"], s["ok"], s["count"]) for s in steps] == [  # 按添加时间先后
+        (ids["ok"][0], True, 1), (ids["ok"][1], True, 1), (ids["sh"], True, 1)]
+    assert steps[0]["name"] == f"n_{ids['ok'][0][:6]}" and steps[0]["link"] == "https://115cdn.com/s/code1?password=1a2b"
+    done = events[-1]
+    assert done["summary"] == {"created": 3, "shared": 3, "failed": 0} and done["errors"] == []
+    assert [(s["share_code"], s["btih"]) for s in done["shares"]] == [("code1", ids["ok"][0]), ("code2", ids["ok"][1]), ("code3", ids["sh"])]
+    assert client.sent == [["f0"], ["f1"], ["d0"]]
+    assert not [c for c in client.calls if c[0] == "list_tasks"]
+    items = dict(conn.execute("SELECT btih, share_code FROM share_items").fetchall())
+    # sh 改记到新的单独分享；原分享 old1 的记录不变；已失效分享 old2 里的 inv 不受影响
+    assert items == {ids["sh"]: "code3", ids["inv"]: "old2", ids["ok"][0]: "code1", ids["ok"][1]: "code2"}
+    assert conn.execute("SELECT share_state, have_vio, receive_code FROM shares WHERE share_code = 'code1'").fetchone()[:] == (0, -1, "1a2b")
+    assert conn.execute("SELECT have_vio FROM shares WHERE share_code = 'old1'").fetchone()[0] == 1
+    # 现在它们都在有效分享里（标记未读）：再选它们单独分享会被跳过；ok[2] 库里还没有任务 → 待定
+    plan = services.classify_singles(conn, ids["ok"] + [ids["sh"]])
+    assert plan["targets"] == [] and plan["pending"] == [ids["ok"][2]]
+    assert sorted(plan["excluded"]["shared"]) == sorted([ids["ok"][0], ids["ok"][1], ids["sh"]])
+
+
+def test_share_single_preview_only_reads_db_and_stream_resolves_pending(conn, no_sleep):
+    ids, client = share_setup(conn)
+    db.upsert_tasks(conn, [make_task(ids["ok"][0], fid="a0"), make_task(ids["inc"], fid="c0", percent=99),
+                           make_task(ids["dl"], display="downloading", fid="b0"), make_task(ids["sh"], fid="d0")], 1)
+    stale = make_task(ids["inv"], fid="e0")
+    del stale["file_id"], stale["delete_file_id"]  # 老记录：已完成但没有下载结果 id
+    db.upsert_tasks(conn, [stale], 1)
+    # a2 在正常的分享里（不单独分享）；sh 所在分享含隐藏文件（要拆出来）
+    db.upsert_shares(conn, [{"share_code": "old3", "share_url": "https://115cdn.com/s/old3", "share_state": 1,
+                             "share_state_text": "正常", "created_at": 3}], created_at=3)
+    db.upsert_share_items(conn, [{"btih": ids["ok"][2], "share_code": "old3", "cid": "x", "name": "x"}], 1)
+    db.set_share_vio(conn, "old3", 0)
+    db.set_share_vio(conn, "old1", 1)
+    sel = [ids["ok"][0], ids["ok"][2], ids["sh"], ids["inv"], ids["inc"], ids["dl"], "0" * 40, ids["ok"][0].upper()]
+    pv = services.preview_single(conn, sel)
+    assert pv == {"selected": 7, "total": 3, "ready": 2, "pending": 1,
+                  "excluded": {"unknown": 1, "shared": 1, "unfinished": 2}}
+    assert not client.calls  # 预演只看库
+    events = list(services.share_single_stream(conn, client, sel, "1a2b"))
+    progress = [e["message"] for e in events if e["type"] == "progress"]
+    assert progress[:2] == ["解析选中的种子…", "正在拉取 115 任务列表补下载结果 id（1 个种子）…"]
+    start = events[2]
+    assert (start["type"], start["total"], start["excluded"]) == ("start", 3, {"unknown": 1, "shared": 1, "unfinished": 2})
+    assert [s["btih"] for s in events if s["type"] == "step"] == [ids["ok"][0], ids["sh"], ids["inv"]]
+    assert client.sent == [["a0"], ["d0"], ["e0"]]
+    assert conn.execute("SELECT file_id FROM tasks WHERE info_hash = ?", (ids["inv"],)).fetchone()[0] == "e0"
+    assert conn.execute("SELECT share_code FROM share_items WHERE btih = ?", (ids["inv"],)).fetchone()[0] == "code3"
+    assert conn.execute("SELECT share_code FROM share_items WHERE btih = ?", (ids["ok"][2],)).fetchone()[0] == "old3"
+
+
+def test_share_single_skips_tasks_without_result_id_or_task(conn, no_sleep):
+    ids, client = share_setup(conn)
+    client.pages = {(12, 1): page([]), (11, 1): page([make_task(ids["ok"][0])])}  # 已完成，但记录里没有下载结果 id
+    db.upsert_tasks(conn, [make_task(ids["ok"][0])], 1)
+    events = list(services.share_single_stream(conn, client, [ids["ok"][0], ids["ok"][1]]))
+    assert events[2]["type"] == "start" and events[2]["total"] == 0
+    assert events[2]["excluded"] == {"notask": 1, "nofid": 1}
+    assert events[-1]["type"] == "done" and events[-1]["summary"] == {"created": 0, "shared": 0, "failed": 0}
+    assert not client.sent
+
+
+def test_share_single_continues_after_rejection_and_stops_at_budget(conn, no_sleep, monkeypatch):
+    ids, client = share_setup(conn)
+    db.upsert_tasks(conn, [make_task(h, fid=f"f{i}", add_time=1700000000 + i) for i, h in enumerate(ids["ok"])], 1)
+    real = client.share_send
+
+    def send(fids):
+        if fids == ["f1"]:
+            raise client115.ApiError115("share/send", "文件不存在")
+        return real(fids)
+    client.share_send = send
+    events = list(services.share_single_stream(conn, client, ids["ok"], "1a2b"))
+    steps = [e for e in events if e["type"] == "step"]
+    assert [(s["ok"], s["btih"]) for s in steps] == [(True, ids["ok"][0]), (False, ids["ok"][1]), (True, ids["ok"][2])]
+    assert "115 拒绝了这个种子的分享：文件不存在" in steps[1]["message"]
+    done = events[-1]
+    assert done["type"] == "done" and done["summary"] == {"created": 2, "shared": 2, "failed": 1}
+    assert done["errors"] == [f"n_{ids['ok'][1][:6]}：115 拒绝了这个种子的分享：文件不存在"]
+    assert conn.execute("SELECT COUNT(*) FROM shares").fetchone()[0] == 4  # old1、old2 + 2 个新的
+    # 失败次数超过上限就中止，带上已完成的部分
+    monkeypatch.setattr(config, "SHARE_MAX_ERRORS", 1)
+    conn.execute("DELETE FROM share_items WHERE btih IN (?, ?)", (ids["ok"][0], ids["ok"][2]))
+    client.fail["share_send"] = client115.ApiError115("share/send", "系统错误")
+    events = list(services.share_single_stream(conn, client, ids["ok"][:2]))
+    assert [e["ok"] for e in events if e["type"] == "step"] == [False, False]
+    assert events[-1]["type"] == "error" and "已失败 2 次，已中止" in events[-1]["message"]
+    assert events[-1]["summary"]["failed"] == 2
+
+
+def test_share_single_config_failure_aborts_and_login_expired_raises(conn, no_sleep):
+    ids, client = share_setup(conn)
+    db.upsert_tasks(conn, [make_task(h, fid=f"f{i}") for i, h in enumerate(ids["ok"][:2])], 1)
+    client.fail["share_update"] = client115.ApiError115("share/updateshare", "系统错误")
+    events = list(services.share_single_stream(conn, client, ids["ok"][:2], "1a2b"))
+    step = [e for e in events if e["type"] == "step"][0]
+    assert step["ok"] is False and "已创建，但设置为长期 / 提取码失败" in step["message"]
+    assert events[-1]["type"] == "error" and events[-1]["summary"]["created"] == 1
+    assert len(client.sent) == 1  # 中止，不再建第二个；建成的那个已入库
+    assert conn.execute("SELECT share_code FROM share_items WHERE btih = ?", (ids["ok"][0],)).fetchone()[0] == "code1"
+    del client.fail["share_update"]
+    client.fail["share_send"] = client115.LoginExpired("share/send", "Cookie 已失效")
+    with pytest.raises(client115.LoginExpired):
+        list(services.share_single_stream(conn, client, [ids["ok"][1]]))
+
+
+def test_refresh_shares_updates_only_own_shares_and_reads_vio_flag(conn):
     db.upsert_shares(conn, [
         {"share_code": "mine1", "share_url": "https://115cdn.com/s/mine1", "receive_code": "1a2b",
          "share_state": 0, "share_state_text": "处理中", "created_at": 1},
@@ -413,18 +553,35 @@ def test_refresh_shares_updates_only_own_shares(conn):
         {"share_code": "personal", "share_url": "https://115cdn.com/s/personal", "receive_code": "9999",
          "share_state": 1, "share_state_text": "正常"},
     ])
+    client.vio = {"mine1": 1}  # 含对匿名访客隐藏的文件
     r = services.refresh_shares(conn, client)
-    assert r == {"total": 2, "updated": 1, "missing": 1}
-    rows = {r[0]: (r[1], r[2], r[3]) for r in conn.execute(
-        "SELECT share_code, share_state, share_state_text, created_at FROM shares")}
-    # personal 是用户的个人分享，不入库；mine2 在 115 上找不到，保持原状
-    assert rows == {"mine1": (1, "正常", 1), "mine2": (0, "处理中", 2)}
+    assert r == {"total": 2, "updated": 1, "missing": 1, "vio": 1}
+    rows = {r[0]: (r[1], r[2], r[3], r[4]) for r in conn.execute(
+        "SELECT share_code, share_state, share_state_text, created_at, have_vio FROM shares")}
+    # personal 是用户的个人分享，不入库；mine2 在 115 上找不到，保持原状（标记也还是 -1 未读取）
+    assert rows == {"mine1": (1, "正常", 1, 1), "mine2": (0, "处理中", 2, -1)}
     assert conn.execute("SELECT folder_count, checked_at FROM shares WHERE share_code = 'mine1'").fetchone()[0] == 3
     assert conn.execute("SELECT checked_at FROM shares WHERE share_code = 'mine1'").fetchone()[0] > 0
-    assert client.calls == [("share_list", 0)]
+    assert client.calls == [("share_list", 0), ("share_have_vio", "mine1")]  # 只给有效分享读标记
+    # 某个分享读不到标记（比如还在处理中）：保留原值，不影响别的
+    client.fail["share_have_vio"] = client115.ApiError115("share/snap", "系统错误")
+    r = services.refresh_shares(conn, client)
+    assert r["vio"] == 0 and conn.execute("SELECT have_vio FROM shares WHERE share_code = 'mine1'").fetchone()[0] == 1
+    # 登录失效：直接抛出
+    client.fail["share_have_vio"] = client115.LoginExpired("share/snap", "Cookie 已失效")
+    with pytest.raises(client115.LoginExpired):
+        services.refresh_shares(conn, client)
+    # 分享已取消（状态 4）就不再读标记
+    del client.fail["share_have_vio"]
+    client.remote[0].update(share_state=4, share_state_text="已取消")
+    n = len(client.calls)
+    assert services.refresh_shares(conn, client)["vio"] == 0
+    assert [c for c in client.calls[n:]] == [("share_list", 0)]
     # 库里没有分享记录时不请求 115
     conn.execute("DELETE FROM shares")
-    assert services.refresh_shares(conn, client) == {"total": 0, "updated": 0, "missing": 0} and len(client.calls) == 1
+    n = len(client.calls)
+    assert services.refresh_shares(conn, client) == {"total": 0, "updated": 0, "missing": 0, "vio": 0}
+    assert len(client.calls) == n
 
 
 def test_share_link():

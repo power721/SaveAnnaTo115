@@ -14,9 +14,12 @@ import httpx
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import client115, config, db, queries, saveanna, services
-from .schemas import ExportSelectedRequest, PreviewRequest, SharePreviewRequest, ShareRequest, SubmitRequest
+from .schemas import (ExportSelectedRequest, PreviewRequest, SharePreviewRequest, ShareRequest, ShareSinglePreviewRequest,
+                      ShareSingleRequest, SubmitRequest)
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 _client: client115.Client115 | None = None
@@ -44,7 +47,28 @@ async def lifespan(_: FastAPI):
         _client.close()
 
 
+class _NoHeuristicCache:
+    """首页和静态文件：不让浏览器按启发式缓存（没有 Cache-Control 时它会直接用旧副本，更新后要强制刷新才看得到新页面），
+    改为每次带 ETag 协商——没变 304，变了重新下载。"""
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or not (scope["path"] == "/" or scope["path"].startswith("/static/")):
+            await self.app(scope, receive, send)
+            return
+
+        async def send_no_cache(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                MutableHeaders(scope=message)["cache-control"] = "no-cache"
+            await send(message)
+
+        await self.app(scope, receive, send_no_cache)
+
+
 app = FastAPI(title="SaveAnna × 115", version="0.1.0", lifespan=lifespan)
+app.add_middleware(_NoHeuristicCache)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
@@ -209,36 +233,70 @@ def get_logs(limit: int = 200, run_id: str | None = None) -> dict:
 
 # ---- 链接分享 ----------------------------------------------------------------
 
-def _share_dir(requested: str) -> str:
-    """分享目录：环境变量固定了保存目录时一律用它，否则用页面传来的保存目录。"""
-    cid = (config.WP_PATH_ID or requested or "").strip()
-    if not cid.isdigit():
-        raise HTTPException(400, "请先选择保存目录（分享目录）")
-    return cid
-
-
 @app.post("/api/share/preview")
 def preview_share(req: SharePreviewRequest) -> dict:
-    """预演（只读）：可分享的种子数、将创建的分享及每个的种子数、被排除的条目。"""
-    cid = _share_dir(req.wp_path_id)  # 参数问题直接 400，不走后面的异常映射
+    """预演（只读）：可分享的种子数、将创建的分享及每个的种子数、按目录的分组、被排除的任务。"""
     try:
         with closing(db.connect()) as conn:
-            return services.share_preview(conn, get_client(), cid, req.per_share)
+            return services.share_preview(conn, get_client(), req.per_share)
     except Exception as e:  # noqa: BLE001
         raise _http_error(e) from e
 
 
+def _btih_list(ids: list[str]) -> list[str]:
+    """校验并规范化 info_hash 列表（小写、去重、保持顺序）。"""
+    out: list[str] = []
+    for h in ids:
+        h = h.strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{40}", h):
+            raise HTTPException(400, "info_hash 无效")
+        if h not in out:
+            out.append(h)
+    return out
+
+
+def _share_code(code: str) -> str:
+    """校验提取码：留空（沿用 115 自动生成的）或 4 位字母 / 数字。"""
+    code = (code or "").strip()
+    if code and not re.fullmatch(r"[A-Za-z0-9]{4}", code):
+        raise HTTPException(400, "提取码需为 4 位字母或数字（留空则沿用 115 自动生成的）")
+    return code
+
+
 @app.post("/api/share")
 def share(req: ShareRequest) -> StreamingResponse:
-    cid = _share_dir(req.wp_path_id)
-    code = req.receive_code.strip()
-    if code and not (len(code) == 4 and code.isalnum()):
-        raise HTTPException(400, "提取码需为 4 位字母或数字（留空则沿用 115 自动生成的）")
+    code = _share_code(req.receive_code)
 
     def gen() -> Iterator[str]:
         with closing(db.connect()) as conn:
             try:
-                for event in services.share_stream(conn, get_client(), cid, code, req.per_share):
+                for event in services.share_stream(conn, get_client(), code, req.per_share):
+                    yield json.dumps(event, ensure_ascii=False) + "\n"
+            except Exception as e:  # noqa: BLE001
+                yield json.dumps({"type": "error", "message": str(e)}, ensure_ascii=False) + "\n"
+
+    return StreamingResponse(gen(), media_type="application/x-ndjson",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.post("/api/shares/single/preview")
+def preview_share_single(req: ShareSinglePreviewRequest) -> dict:
+    """预演（只读库，不碰 115）：选中的种子里多少个可以单独分享、多少个跳过及原因。"""
+    ids = _btih_list(req.btih)
+    with closing(db.connect()) as conn:
+        return services.preview_single(conn, ids)
+
+
+@app.post("/api/shares/single")
+def share_single(req: ShareSingleRequest) -> StreamingResponse:
+    """为选中的每个种子各创建一个分享（列表每行的「创建分享」和「逐个分享选中」共用），NDJSON 事件流。"""
+    ids = _btih_list(req.btih)
+    code = _share_code(req.receive_code)
+
+    def gen() -> Iterator[str]:
+        with closing(db.connect()) as conn:
+            try:
+                for event in services.share_single_stream(conn, get_client(), ids, code):
                     yield json.dumps(event, ensure_ascii=False) + "\n"
             except Exception as e:  # noqa: BLE001
                 yield json.dumps({"type": "error", "message": str(e)}, ensure_ascii=False) + "\n"
@@ -255,7 +313,7 @@ def get_shares() -> dict:
 
 @app.post("/api/shares/refresh")
 def refresh_shares() -> dict:
-    """从 115 的分享列表刷新本工具创建的分享的状态（只读 115）。"""
+    """从 115 刷新本工具创建的分享的状态和「含隐藏文件」标记（只读 115）。只在用户点击时调用，不自动轮询。"""
     try:
         with closing(db.connect()) as conn:
             result = services.refresh_shares(conn, get_client())

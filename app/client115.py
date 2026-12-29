@@ -248,19 +248,24 @@ class Client115:
         d = self._post_form(SHARE_URL + "/updateshare", {}, data, "share/updateshare")
         return d["data"] if isinstance(d.get("data"), dict) else d
 
-    def share_info(self, share_code: str) -> dict:
-        """一个分享的当前信息（share_state / receive_code / share_url / share_ex_time ...）。"""
-        d = self._get(SHARE_URL + "/shareinfo", {"share_code": share_code}, "share/shareinfo")
-        if not isinstance(d.get("data"), dict):
-            raise ApiError115("share/shareinfo", "响应缺少 data")
-        return share_fields(d["data"])
-
     def share_list(self, offset: int = 0, limit: int = 100) -> dict:
         """自己的全部分享（含已取消的）：{"count": 总数, "items": [分享信息...]}。"""
         d = self._get(SHARE_URL + "/slist", {"offset": offset, "limit": limit, "show_cancel_share": 1,
                                               "share_state": 0}, "share/slist")
         items = [share_fields(it) for it in (d.get("list") or []) if isinstance(it, dict)]
         return {"count": int(d.get("count") or 0), "offset": offset, "limit": limit, "items": items}
+
+    def share_have_vio(self, share_code: str) -> int:
+        """分享是否含被 115 判为违规、只对匿名访客隐藏的文件（share/snap 的 have_vio_file）。
+
+        本人登录看分享是完整的，别人匿名访问会少了这些文件，所以这种分享里的种子不能拿去认领。
+        返回 1 = 含隐藏文件，0 = 不含，-1 = 响应里没有这个标记。
+        """
+        d = self._get(SHARE_URL + "/snap", {"share_code": share_code, "cid": 0, "limit": 1, "offset": 0}, "share/snap")
+        data = d["data"] if isinstance(d.get("data"), dict) else d
+        info = data.get("shareinfo") if isinstance(data.get("shareinfo"), dict) else {}
+        v = info.get("have_vio_file")
+        return -1 if v is None or v == "" else int(v)
 
     # ---- 账号与空间 ----------------------------------------------------------
     def user_info(self) -> dict:

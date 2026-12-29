@@ -65,6 +65,8 @@ select { padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px; ba
 .btn.small { padding: 3px 8px; font-size: 12px; }
 .btn.tiny { padding: 1px 6px; font-size: 11px; }
 .btn.danger { color: var(--err); }
+td.act { white-space: nowrap; }
+td.act .btn + .btn { margin-left: 4px; }
 
 /* 统计条 */
 .stats { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 20px 0; }

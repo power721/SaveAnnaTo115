@@ -43,7 +43,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     add_time       INTEGER NOT NULL,
     last_update    INTEGER NOT NULL,
     wp_path_id     TEXT NOT NULL DEFAULT '',
-    synced_at      INTEGER NOT NULL
+    synced_at      INTEGER NOT NULL,
+    file_id        TEXT NOT NULL DEFAULT '' -- 下载结果的 115 文件 / 目录 id（delete_file_id），单独分享时用
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_display_status ON tasks(display_status);
 
@@ -72,6 +73,7 @@ CREATE TABLE IF NOT EXISTS shares (
     share_ex_time    INTEGER NOT NULL DEFAULT 0,  -- -1 = 永不过期，其余为到期时间戳
     share_state      INTEGER NOT NULL DEFAULT 0,  -- 115 原始值：0 处理中 / 1 正常 / 4 已取消 / 6 违规 / 7 已过期
     share_state_text TEXT NOT NULL DEFAULT '',
+    have_vio         INTEGER NOT NULL DEFAULT -1, -- 115 的 have_vio_file：1 = 含对匿名访客隐藏的违规文件；-1 = 未检查
     share_title      TEXT NOT NULL DEFAULT '',
     folder_count     INTEGER NOT NULL DEFAULT 0,
     file_size        INTEGER NOT NULL DEFAULT 0,  -- 字节
@@ -90,6 +92,12 @@ CREATE TABLE IF NOT EXISTS share_items (
 CREATE INDEX IF NOT EXISTS idx_share_items_code ON share_items(share_code);
 """
 
+# 已有库的增量迁移：(表, 列, 列定义)。init_db 里缺哪列就补哪列
+MIGRATIONS = [
+    ("tasks", "file_id", "TEXT NOT NULL DEFAULT ''"),
+    ("shares", "have_vio", "INTEGER NOT NULL DEFAULT -1"),
+]
+
 
 def connect(db_path: Any = None) -> sqlite3.Connection:
     path = Path(config.DB_PATH if db_path is None else db_path)
@@ -104,6 +112,10 @@ def connect(db_path: Any = None) -> sqlite3.Connection:
 def init_db(db_path: Any = None) -> None:
     with closing(connect(db_path)) as conn:
         conn.executescript(SCHEMA)
+        for table, column, ddl in MIGRATIONS:
+            if column not in {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+        conn.commit()
 
 
 # ---- torrents ---------------------------------------------------------------
@@ -158,6 +170,7 @@ def task_row(t: dict, synced_at: int) -> tuple:
         int(t.get("last_update") or 0),
         str(t.get("wp_path_id") or ""),
         synced_at,
+        str(t.get("delete_file_id") or t.get("file_id") or ""),
     )
 
 
@@ -166,13 +179,13 @@ def upsert_tasks(conn: sqlite3.Connection, tasks: Iterable[dict], synced_at: int
     with conn:
         conn.executemany(
             """
-            INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+            INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(info_hash) DO UPDATE SET
                 name=excluded.name, status=excluded.status,
                 display_status=excluded.display_status, status_text=excluded.status_text,
                 percent_done=excluded.percent_done, size=excluded.size, url=excluded.url,
                 add_time=excluded.add_time, last_update=excluded.last_update,
-                wp_path_id=excluded.wp_path_id, synced_at=excluded.synced_at
+                wp_path_id=excluded.wp_path_id, synced_at=excluded.synced_at, file_id=excluded.file_id
             """,
             rows,
         )
@@ -227,7 +240,7 @@ _SHARE_INT = {"share_duration", "share_ex_time", "share_state", "folder_count", 
 
 def upsert_shares(conn: sqlite3.Connection, shares: Iterable[dict], created_at: int | None = None,
                   checked_at: int | None = None) -> int:
-    """写入 / 更新分享记录。新建的补 created_at；刷新状态时补 checked_at。"""
+    """写入 / 更新分享记录。新建的补 created_at；刷新状态时补 checked_at。不改 have_vio（见 set_share_vio）。"""
     rows = []
     for s in shares:
         r = {k: (int(s.get(k) or 0) if k in _SHARE_INT else str(s.get(k) or "")) for k in SHARE_COLUMNS}
@@ -250,6 +263,13 @@ def upsert_shares(conn: sqlite3.Connection, shares: Iterable[dict], created_at: 
                 checked_at=excluded.checked_at
             """, rows)
     return len(rows)
+
+
+def set_share_vio(conn: sqlite3.Connection, share_code: str, have_vio: int, checked_at: int | None = None) -> None:
+    """记录某个分享是否含对匿名访客隐藏的文件（115 的 have_vio_file：1 含 / 0 不含 / -1 未知）。"""
+    with conn:
+        conn.execute("UPDATE shares SET have_vio = ?, checked_at = COALESCE(?, checked_at) WHERE share_code = ?",
+                     (int(have_vio), checked_at, share_code))
 
 
 def upsert_share_items(conn: sqlite3.Connection, items: Iterable[dict], shared_at: int) -> int:

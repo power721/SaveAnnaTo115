@@ -27,8 +27,9 @@ STATUS_FILTERS = {
     "paused": "k.display_status = 'paused'",
     "finished": "k.display_status = 'finished'",
     "incomplete": "k.display_status = 'finished' AND k.percent_done < 100",
-    # SaveAnna 只允许认领 100% 完整保存的种子；115 有少量任务标记完成但 percentDone < 100
-    "claimable": "k.display_status = 'finished' AND k.percent_done >= 100",
+    # 只有「所在分享正常且不含对匿名访客隐藏的文件」的种子才可认领：115 会把违规文件对分享的匿名访客
+    # 隐藏（本人登录看是完整的），光看 115 标记完成不够，别人未必能下全。标记用「刷新状态」从 115 读取
+    "claimable": ("k.display_status = 'finished' AND k.percent_done >= 100 AND s.share_state = 1 AND s.have_vio = 0"),
     "active": "k.display_status IN ('waiting', 'downloading', 'paused')",
     "other": "k.info_hash IS NOT NULL AND k.display_status NOT IN (%s)" % ",".join("?" * len(KNOWN_STATUS)),
 }
@@ -36,13 +37,14 @@ STATUS_FILTERS = {
 GROUP_SQL = ("CASE WHEN k.info_hash IS NULL THEN 'none' "
              "WHEN k.display_status = 'finished' AND k.percent_done < 100 THEN 'incomplete' "
              "ELSE k.display_status END")
-# 分享状态分组：未分享 / 已分享（含处理中）/ 已失效（取消、违规、过期）
-SHARE_LABEL = {"unshared": "未分享", "shared": "已分享", "invalid": "分享已失效"}
+# 分享状态分组：未分享 / 已分享（含处理中）/ 已失效（取消、违规、过期）；vio 是附加筛选（分享含对匿名访客隐藏的文件）
+SHARE_LABEL = {"unshared": "未分享", "shared": "已分享", "invalid": "分享已失效", "vio": "分享含隐藏文件"}
 SHARE_ORDER = ["unshared", "shared", "invalid"]
 SHARE_FILTERS = {
     "unshared": "si.btih IS NULL",
     "shared": "si.btih IS NOT NULL AND s.share_state IN (0, 1)",
     "invalid": "si.btih IS NOT NULL AND s.share_state NOT IN (0, 1)",
+    "vio": "si.btih IS NOT NULL AND s.have_vio = 1",
 }
 SHARE_GROUP_SQL = ("CASE WHEN si.btih IS NULL THEN 'unshared' "
                    "WHEN s.share_state IN (0, 1) THEN 'shared' ELSE 'invalid' END")
@@ -67,8 +69,10 @@ SELECT t.*, k.info_hash AS k_info_hash, k.name AS k_name, k.status AS k_status,
        k.display_status AS k_display_status, k.status_text AS k_status_text,
        k.percent_done AS k_percent_done, k.size AS k_size, k.url AS k_url,
        k.add_time AS k_add_time, k.last_update AS k_last_update, k.wp_path_id AS k_wp_path_id,
+       k.file_id AS k_file_id,
        s.share_code AS s_share_code, s.share_url AS s_share_url, s.receive_code AS s_receive_code,
-       s.share_state AS s_share_state, s.share_state_text AS s_share_state_text, si.shared_at AS s_shared_at
+       s.share_state AS s_share_state, s.share_state_text AS s_share_state_text, si.shared_at AS s_shared_at,
+       s.have_vio AS s_have_vio
 """ + JOIN_SQL
 
 
@@ -144,16 +148,20 @@ def row_to_item(row: sqlite3.Row) -> dict:
             "add_time": row["k_add_time"],
             "last_update": row["k_last_update"],
             "wp_path_id": row["k_wp_path_id"],
+            "file_id": row["k_file_id"] or "",  # 下载结果的 115 文件 / 目录 id，单独分享时用
         }
     code, url = row["s_share_code"], row["s_share_url"] or ""
     share = None
     if code:
         state = int(row["s_share_state"] or 0)
+        have_vio = int(row["s_have_vio"] if row["s_have_vio"] is not None else -1)
         share = {
             "share_code": code, "url": url, "receive_code": row["s_receive_code"] or "",
             "link": services.share_link(url, row["s_receive_code"] or ""),
             "state": state, "state_text": row["s_share_state_text"] or "",
             "shared_at": row["s_shared_at"],
+            "have_vio": have_vio,  # 1 = 含对匿名访客隐藏的文件（不能认领）；0 = 不含；-1 = 还没刷新过
+            "claim_ok": state == 1 and have_vio == 0,
         }
     return {
         "btih": row["btih"],
@@ -228,10 +236,12 @@ def stats(conn: sqlite3.Connection) -> dict:
     rows = conn.execute(f"""
         SELECT t.danger, {GROUP_SQL} AS st, {SHARE_GROUP_SQL} AS sh, COUNT(*) AS n,
                SUM(CASE WHEN t.claimed = 0 AND t.submitted = 0 THEN 1 ELSE 0 END) AS unsaved,
-               SUM(CASE WHEN k.display_status = 'finished' AND k.percent_done >= 100 THEN 1 ELSE 0 END) AS claimable
+               SUM(CASE WHEN {STATUS_FILTERS["claimable"]} THEN 1 ELSE 0 END) AS claimable,
+               SUM(CASE WHEN k.display_status = 'finished' AND k.percent_done >= 100 AND s.share_state IN (0, 1)
+                             AND s.have_vio = 1 THEN 1 ELSE 0 END) AS share_vio
         {JOIN_SQL}
         GROUP BY t.danger, st, sh""").fetchall()
-    out: dict[str, Any] = {"total": 0, "unsaved": 0, "claimable": 0, "by_danger": {}, "by_status": {},
+    out: dict[str, Any] = {"total": 0, "unsaved": 0, "claimable": 0, "share_vio": 0, "by_danger": {}, "by_status": {},
                            "by_danger_unsaved": {}, "by_share": dict.fromkeys(SHARE_ORDER, 0)}
     for r in rows:
         st = r["st"]
@@ -239,6 +249,7 @@ def stats(conn: sqlite3.Connection) -> dict:
         out["total"] += r["n"]
         out["unsaved"] += r["unsaved"] or 0
         out["claimable"] += r["claimable"] or 0
+        out["share_vio"] += r["share_vio"] or 0
         out["by_danger"][r["danger"]] = out["by_danger"].get(r["danger"], 0) + r["n"]
         out["by_danger_unsaved"][r["danger"]] = out["by_danger_unsaved"].get(r["danger"], 0) + (r["unsaved"] or 0)
         out["by_status"][group] = out["by_status"].get(group, 0) + r["n"]
@@ -249,7 +260,7 @@ def stats(conn: sqlite3.Connection) -> dict:
 
 
 def list_shares(conn: sqlite3.Connection) -> dict:
-    """本工具创建的全部分享（新的在前），带每个分享里的种子数。"""
+    """本工具创建的全部分享（新的在前），带每个分享里的种子数和「含隐藏文件」标记。"""
     rows = conn.execute("""
         SELECT s.*, COUNT(si.btih) AS torrent_count
         FROM shares s LEFT JOIN share_items si ON si.share_code = s.share_code
@@ -258,8 +269,11 @@ def list_shares(conn: sqlite3.Connection) -> dict:
     for r in rows:
         it = dict(r)
         it["share_state"] = int(it["share_state"] or 0)
+        it["have_vio"] = int(it["have_vio"] if it["have_vio"] is not None else -1)
         it["active"] = it["share_state"] in services.SHARE_ACTIVE_STATES
         it["share_group"] = share_group(it["share_state"], True)
+        # 可以认领 / 可以提交给 SaveAnna：分享已处理完（正常）且不含对匿名访客隐藏的文件
+        it["claim_ok"] = it["share_state"] == 1 and it["have_vio"] == 0
         it["link"] = services.share_link(it["share_url"], it["receive_code"])
         items.append(it)
     return {"count": len(items), "items": items, "labels": SHARE_LABEL}
@@ -272,8 +286,8 @@ def share_torrents(conn: sqlite3.Connection, share_code: str) -> dict:
     if share is None:
         return {"share_code": share_code, "count": 0, "items": []}
     rows = conn.execute("""
-        SELECT si.btih, si.cid, si.name AS dl_name, si.shared_at, t.name, t.size_gb, k.percent_done, k.size AS k_size
-        FROM share_items si LEFT JOIN torrents t ON t.btih = si.btih LEFT JOIN tasks k ON k.info_hash = si.btih
+        SELECT si.btih, si.cid, si.name AS dl_name, si.shared_at, t.name, t.size_gb
+        FROM share_items si LEFT JOIN torrents t ON t.btih = si.btih
         WHERE si.share_code = ? ORDER BY si.shared_at, t.name, si.btih""", (share_code,)).fetchall()
     items = [{"btih": r["btih"], "cid": r["cid"], "name": r["name"] or r["dl_name"], "size_gb": r["size_gb"],
               "shared_at": r["shared_at"]} for r in rows]
@@ -284,13 +298,14 @@ def share_torrents(conn: sqlite3.Connection, share_code: str) -> dict:
 
 
 def share_text(conn: sqlite3.Connection, share_code: str | None = None) -> str:
-    """给 SaveAnna「批量上传」用的提交文本：每个有效分享一段（链接、提取码、包含的种子清单）。
+    """给 SaveAnna「批量上传」用的提交文本：每个分享一段（链接、提取码、包含的种子清单）。
 
-    清单用 115 上实际的种子文件夹名（对方在分享里看到的名字），每行 ``info_hash  文件夹名``。
-    ``share_code`` 为空时输出全部有效分享，按创建先后排列。
+    只输出状态正常、不含对匿名访客隐藏的文件的分享（和可认领的条件一致），别人才能下全。
+    清单每行 ``info_hash  种子名``（种子名即 115 离线任务的名称，通常就是下载下来的文件夹名）。
+    ``share_code`` 为空时输出全部，按创建先后排列。
     """
-    sql = "SELECT share_code, share_url, receive_code FROM shares WHERE share_state IN (?, ?)"
-    params: list = list(services.SHARE_ACTIVE_STATES)
+    sql = "SELECT share_code, share_url, receive_code FROM shares WHERE share_state = 1 AND have_vio = 0"
+    params: list = []
     if share_code is not None:
         sql += " AND share_code = ?"
         params.append(share_code)
@@ -298,15 +313,15 @@ def share_text(conn: sqlite3.Connection, share_code: str | None = None) -> str:
     items: dict[str, list[sqlite3.Row]] = {}
     for r in conn.execute("""
             SELECT si.share_code, si.btih, si.name FROM share_items si
-            JOIN shares s ON s.share_code = si.share_code WHERE s.share_state IN (?, ?)
-            ORDER BY si.shared_at, si.name, si.btih""", list(services.SHARE_ACTIVE_STATES)):
+            JOIN shares s ON s.share_code = si.share_code WHERE s.share_state = 1 AND s.have_vio = 0
+            ORDER BY si.shared_at, si.name, si.btih"""):
         items.setdefault(r["share_code"], []).append(r)
     blocks = []
     for no, s in enumerate(shares, 1):
         code = s["receive_code"]
         rows = items.get(s["share_code"], [])
         lines = [f"分享 {no}", f"链接：{services.share_link(s['share_url'], code)}",
-                 f"提取码：{code or '无'}", f"包含 {len(rows)} 个种子（info_hash  种子文件夹名）："]
+                 f"提取码：{code or '无'}", f"包含 {len(rows)} 个种子（info_hash  种子名）："]
         lines += [f"{r['btih']}  {r['name']}" for r in rows]
         blocks.append("\n".join(lines))
     return ("\n\n".join(blocks) + "\n") if blocks else ""
@@ -325,6 +340,7 @@ def meta(conn: sqlite3.Connection) -> dict:
         "share_labels": SHARE_LABEL,
         "share_order": SHARE_ORDER,
         "excluded_labels": services.EXCLUDED_LABEL,
+        "single_labels": services.SINGLE_EXCLUDED_LABEL,
         "saveanna": {
             "last_sync": int(db.meta_get(conn, "last_saveanna_sync", 0) or 0),
             "generated_at": db.meta_get(conn, "generated_at", ""),

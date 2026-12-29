@@ -19,11 +19,18 @@ class ExportSelectedRequest(BaseModel):
 
 
 class SharePreviewRequest(BaseModel):
-    wp_path_id: str = ""
     per_share: int = 100
 
 
 class ShareRequest(BaseModel):
-    wp_path_id: str = ""
     receive_code: str = ""
     per_share: int = 100
+
+
+class ShareSinglePreviewRequest(BaseModel):
+    btih: list[str] = Field(min_length=1)
+
+
+class ShareSingleRequest(BaseModel):
+    btih: list[str] = Field(min_length=1)
+    receive_code: str = ""

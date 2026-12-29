@@ -89,6 +89,19 @@
   }
   const getJSON = (path) => api(path).then((r) => r.json());
   const postJSON = (path, body) => api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then((r) => r.json());
+  // 读 NDJSON 事件流（提交 / 分享等长操作的进度），每行一个 JSON 事件
+  async function readEvents(r, onEvent) {
+    const reader = r.body.getReader(); const dec = new TextDecoder(); let buf = '';
+    while (true) {
+      const { value, done } = await reader.read(); if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+        if (line) onEvent(JSON.parse(line));
+      }
+    }
+  }
   function toast(msg, kind = 'info', ms = 5000) {
     const el = document.createElement('div');
     el.className = 'toast ' + kind; el.textContent = msg;
@@ -114,7 +127,8 @@
     fillSelect($('#f-source'), m.sources.map((s) => ({ value: s.id, label: s.zh || s.en || s.id })));
     fillSelect($('#f-status'), m.status_order.map((k) => ({ value: k, label: m.status_labels[k] })),
       [{ value: 'active', label: '进行中（等待 / 下载中 / 暂停）' }, { value: 'claimable', label: '已完成且 100%（可认领）' }]);
-    fillSelect($('#f-share'), (m.share_order || []).map((k) => ({ value: k, label: m.share_labels[k] })));
+    fillSelect($('#f-share'), (m.share_order || []).map((k) => ({ value: k, label: m.share_labels[k] })),
+      [{ value: 'vio', label: m.share_labels.vio || '分享含隐藏文件' }]);
     renderDomainChips();
     renderSaveDir();
     render115Info();
@@ -164,11 +178,12 @@
       if (k === 'other' && !s.by_status.other) return;
       const title = { incomplete: '115 标记完成但进度不足 100%，可重新提交（点击筛选）' }[k] || '点击按此 115 状态筛选';
       add(`<b>${s.by_status[k] || 0}</b> ${esc(L[k])}`, 'st-' + k, title, () => pickStatus(k));
-      if (k === 'finished') add(`<b>${s.claimable || 0}</b> 可认领`, 'st-finished', '115 已完成且进度 100% 的种子，可到 SaveAnna 批量认领（点击筛选）', () => pickStatus('claimable'));
+      if (k === 'finished') add(`<b>${s.claimable || 0}</b> 可认领`, 'st-finished', '115 已完成且进度 100%，并且所在分享正常、不含对匿名访客隐藏的文件的种子，可到 SaveAnna 批量认领（点击筛选）', () => pickStatus('claimable'));
     });
     const byShare = s.by_share || {};
     const pickShare = (k) => { F.share = k; $('#f-share').value = k; reload(); };
     add(`<b>${byShare.shared || 0}</b> 已分享`, 'st-finished', '已创建 115 分享链接的种子（点击筛选）', () => pickShare('shared'));
+    if (s.share_vio) add(`<b>${s.share_vio}</b> 分享含隐藏文件`, 'warn', '所在分享含被 115 对匿名访客隐藏的文件，别人下不全，不能认领（点击筛选）', () => pickShare('vio'));
     if (byShare.invalid) add(`<b>${byShare.invalid}</b> 分享失效`, 'warn', '所在分享已被取消 / 违规 / 过期，下次「创建分享」时会重新分享（点击筛选）', () => pickShare('invalid'));
     add(`<b>${s.total}</b> 合计`, 'muted');
   }
@@ -220,6 +235,13 @@
     if (item.submitted) parts.push(`网盘 ${item.submission_count}`);
     return parts.length ? `<span class="ok">${parts.join(' · ')}</span>` : '<span class="warn">未保存</span>';
   }
+  // 「可认领」标记：分享正常且不含对匿名访客隐藏的文件；分享含隐藏文件的不能认领
+  function claimMark(item) {
+    if (!item.share || item.share_group === 'invalid') return '';
+    if (item.share.have_vio === 1) return ' <span class="badge sh-invalid" title="分享含被 115 对匿名访客隐藏的文件，别人下不全，不能认领">隐藏</span>';
+    if (item.share.claim_ok) return ' <span class="ok" title="分享正常且不含隐藏文件，可认领">✓ 可认领</span>';
+    return '';
+  }
   // 分享列：未分享 / 链接徽标（点击复制「链接?password=提取码」）/ 已失效
   function shareCell(item) {
     const s = item.share;
@@ -228,8 +250,41 @@
       return `<span class="badge sh-invalid" title="分享已失效（${esc(s.state_text || '已取消 / 违规 / 过期')}），下次「创建分享」时会重新分享">已失效</span>`;
     }
     const code = s.receive_code ? ` · 提取码 ${esc(s.receive_code)}` : '';
-    return `<button class="sharelink" data-link="${esc(s.link)}" title="点击复制分享链接${code}">${esc(s.url.replace(/^https?:\/\//, ''))}</button>`
-      + (s.state === 0 ? '<div class="warn" title="115 审核中，审核通过后链接可访问">审核中</div>' : '');
+    return `<button class="sharelink" data-link="${esc(s.link)}" title="点击复制分享链接${code}">${esc(s.url.replace(/^https?:\/\//, ''))}</button>${claimMark(item)}`
+      + (s.state === 0 ? '<div class="warn" title="115 审核中，审核通过后链接可访问">处理中</div>' : '');
+  }
+  // 单独分享按钮：115 已 100% 下载完成，且还没分享、分享已失效、或所在分享含隐藏文件
+  //（「含隐藏文件」是分享级的标记，看不出批里是哪个种子，所以要把种子逐个单独分享）
+  function canShareOne(it) {
+    return !!it.task && it.status_group === 'finished' && num(it.task.percentDone) >= 100
+      && (!it.share || it.share_group === 'invalid' || it.share.have_vio === 1);
+  }
+  // 为一个种子单独创建分享：确认 → 调接口（和「逐个分享选中」同一个事件流）→ 刷新列表和统计
+  async function shareOne(btih) {
+    const it = state.items.find((x) => x.btih === btih);
+    if (!it || state.busy) return;
+    const code = S.shareCode !== null ? S.shareCode : (state.meta.defaults.share_code || '');
+    const cur = !it.share ? '' : it.share_group === 'invalid'
+      ? '\n\n它原来的分享已失效，会改记到新的分享。'
+      : `\n\n它现在在分享 ${it.share.share_code} 里（该分享含隐藏文件）。创建后它会改记到新的单独分享；原分享在 115 上不变，要取消请到 115 网页操作。`;
+    if (!confirm(`为「${it.name}」创建单独的分享链接？\n长期有效${code ? `，提取码 ${code}` : '，提取码由 115 自动生成'}。${cur}`)) return;
+    state.busy = true; updateSelInfo();
+    try {
+      const r = await api('/api/shares/single', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ btih: [btih], receive_code: code }) });
+      let done = null, failure = '';
+      await readEvents(r, (ev) => {
+        if (ev.type === 'done') done = ev;
+        else if (ev.type === 'error') failure = ev.message;
+        else if (ev.type === 'step' && !ev.ok) failure = ev.message;
+      });
+      if (done && done.summary.created) toast(`已创建单独分享：${done.shares[0].link}（115 处理中，稍后到「分享链接」里刷新状态）`, 'ok', 12000);
+      else toast(failure || '没有创建分享', 'error', 10000);
+    } catch (e) { toast(e.message, 'error', 10000); }
+    finally {
+      state.busy = false; updateSelInfo();
+      Promise.all([loadStats(), loadList()]).catch(() => {});
+    }
   }
   function renderRows() {
     const tb = $('#rows');
@@ -238,6 +293,7 @@
     } else {
       tb.innerHTML = state.items.map((it) => {
         const sel = state.selection.has(it.btih);
+        const one = canShareOne(it) ? ` <button class="btn tiny share" data-share-one="${it.btih}" title="只为这个种子创建一个分享链接（长期有效）">创建分享</button>` : '';
         return `<tr class="${sel ? 'sel' : ''}" data-btih="${it.btih}">
           <td class="ck"><input type="checkbox" ${sel ? 'checked' : ''}></td>
           <td class="name" title="${esc(it.name)}"><div class="n">${esc(it.name)}</div><div class="h">${it.btih}</div></td>
@@ -251,7 +307,7 @@
           <td class="num">${it.task ? fmtBytes(it.task.size) : '–'}</td>
           <td class="time" title="${esc(it.task ? fmtTime(it.task.add_time) : '')}">${it.task ? ago(it.task.add_time) : '–'}</td>
           <td class="shcell">${shareCell(it)}</td>
-          <td><button class="btn tiny copy" data-magnet="${esc(it.magnet)}">复制磁力</button></td>
+          <td class="act"><button class="btn tiny copy" data-magnet="${esc(it.magnet)}">复制磁力</button>${one}</td>
         </tr>`;
       }).join('');
     }
@@ -261,6 +317,7 @@
     const n = state.selection.size;
     $('#sel-info').textContent = n ? `已选 ${n} 条` : '未选择';
     $('#btn-submit').disabled = !n || state.busy;
+    $('#btn-share-one').disabled = !n || state.busy;
     $('#btn-export-sel').disabled = !n; $('#btn-copy').disabled = !n; $('#btn-clear').disabled = !n;
     $('#ck-page').checked = state.items.length > 0 && state.items.every((it) => state.selection.has(it.btih));
   }
@@ -403,16 +460,7 @@
     const log = $('#submit-log');
     try {
       const r = await api('/api/submit', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ btih: ids, wp_path_id: saveDirId() }) });
-      const reader = r.body.getReader(); const dec = new TextDecoder(); let buf = '';
-      while (true) {
-        const { value, done } = await reader.read(); if (done) break;
-        buf += dec.decode(value, { stream: true });
-        let i;
-        while ((i = buf.indexOf('\n')) >= 0) {
-          const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
-          if (line) handleEvent(JSON.parse(line), log);
-        }
-      }
+      await readEvents(r, (ev) => handleEvent(ev, log));
     } catch (e) { log.textContent += `\n出错：${e.message}`; toast(e.message, 'error', 10000); }
     finally {
       state.busy = false; updateSelInfo(); $('#submit-cancel').textContent = '关闭';
@@ -513,16 +561,23 @@
   }
 
   // ---------- 115 分享 ----------
-  // 把保存目录里 115 已 100% 下载完成、尚未分享的种子按批创建分享链接；每个种子的分享状态记在库里
-  const share = { total: 0, done: 0, items: [] };
+  // 把 115 离线任务里已 100% 下载完成、尚未分享的种子按批创建分享链接；每个种子的分享状态记在库里
+  // 对话框有两种模式：batch = 把离线任务里可分享的种子按批分享；single = 为选中的每个种子各建一个分享
+  const share = { total: 0, done: 0, items: [], mode: 'batch', okHashes: [] };
   const shareBatchSize = () => clampNum($('#share-batch').value, ...state.meta.limits.share_batch_range, state.meta.limits.share_batch);
+  const excludedText = (ex) => {
+    const X = share.mode === 'single' ? (state.meta.single_labels || {}) : (state.meta.excluded_labels || {});
+    return Object.entries(ex || {}).filter(([, v]) => v).map(([k, v]) => `${X[k] || k} ${v}`).join('、');
+  };
   function copyText(text, msg) {
     navigator.clipboard.writeText(text).then(() => toast(msg, 'ok', 3000)).catch(() => toast('复制失败', 'error'));
   }
-  async function openShareDialog() {
+  async function openShareDialog(mode = 'batch') {
     if (state.busy) return;
-    if (!saveDirId()) { toast('请先选择保存目录', 'warn'); openDirDialog(); return; }
-    $('#share-summary').innerHTML = '<p class="info">正在检查分享目录与 115 任务列表…</p>';
+    share.mode = mode; share.okHashes = [];
+    $('#share-title').textContent = mode === 'single' ? '逐个分享选中的种子' : '创建 115 分享';
+    $('#share-batch-label').hidden = mode === 'single';  // 单独分享固定每个种子一个分享，没有「每批」
+    $('#share-summary').innerHTML = '<p class="info">正在拉取 115 离线任务列表…</p>';
     $('#share-options').hidden = true; $('#share-progress').hidden = true;
     $('#share-log').textContent = ''; $('#share-progress-fill').style.width = '0';
     $('#share-ok').hidden = false; $('#share-ok').disabled = true; $('#share-cancel').textContent = '取消';
@@ -534,23 +589,40 @@
   }
   async function loadSharePreview() {
     const per = shareBatchSize();
+    const single = share.mode === 'single';
     try {
-      const pv = await postJSON('/api/share/preview', { wp_path_id: saveDirId(), per_share: per });
-      share.preview = pv;
-      const X = state.meta.excluded_labels || {};
-      const ex = Object.entries(pv.excluded || {}).filter(([, v]) => v).map(([k, v]) => `${X[k] || k} ${v}`).join('、') || '无';
-      const sizes = pv.batches || [];
-      const desc = sizes.length ? `${sizes.length} 个分享（${sizes.slice(0, 10).join(' + ')}${sizes.length > 10 ? ' + …' : ''}）` : '0 个分享';
-      $('#share-summary').innerHTML = `
-        <ul class="kv">
-          <li><b>分享目录</b> ${esc(saveDirName())}，共 ${pv.dir_count} 项</li>
-          <li><b>可分享</b> ${pv.total} 个种子（115 已完成且 100%，尚未分享）→ ${esc(desc)}</li>
-          <li><b>不分享</b> ${esc(ex)}</li>
-          ${pv.elsewhere ? `<li><b>注意</b>另有 ${pv.elsewhere} 个已完成 100% 的种子不在分享目录里，先把它们移过来再分享</li>` : ''}
-        </ul>
-        <p class="info">分享为长期有效，每个最多 ${per} 个种子；新建后 115 会先审核（「处理中」），状态可在「分享链接」里刷新。</p>`;
+      if (single) {
+        // 只看库：已选中且 115 已完成 100% 的种子；已在正常分享里的、未完成的跳过
+        const pv = await postJSON('/api/shares/single/preview', { btih: [...state.selection] });
+        share.preview = pv;
+        const ex = excludedText(pv.excluded) || '无';
+        $('#share-summary').innerHTML = `
+          <ul class="kv">
+            <li><b>已选</b> ${pv.selected} 个 → <b>单独分享 ${pv.total} 个</b>（每个种子各建一个分享链接）${pv.pending ? `，其中 ${pv.pending} 个还没有下载结果 id，开始时会先拉一遍 115 任务列表补上` : ''}</li>
+            <li><b>跳过</b> ${esc(ex)}</li>
+          </ul>
+          <p class="info">按添加时间先后逐个创建，每个分享长期有效。用于批量分享被标记「含隐藏文件」时把种子拆出来：各自的分享再看标记，就知道是哪个种子有问题。
+            种子会改记到新的单独分享，原来的分享在 115 上不变（要取消请到 115 网页操作）；建成的会从选中里移除，失败的保留选中。</p>`;
+      } else {
+        // 分享对象来自 115 离线任务（已完成 100% 且未分享的种子），不依赖任何目录
+        const pv = await postJSON('/api/share/preview', { per_share: per });
+        share.preview = pv;
+        const ex = excludedText(pv.excluded) || '无';
+        const sizes = pv.batches || [];
+        const desc = sizes.length ? `${sizes.length} 个分享（${sizes.slice(0, 10).join(' + ')}${sizes.length > 10 ? ' + …' : ''}）` : '0 个分享';
+        // 115 要求一个分享里的条目在同一目录，所以按任务的保存目录分组
+        const groups = (pv.groups || []).map((g) => `${esc(g.name)} ${g.count} 个 → ${g.shares} 个分享`).join('；');
+        $('#share-summary').innerHTML = `
+          <ul class="kv">
+            <li><b>可分享</b> ${pv.total} 个种子（115 离线任务已完成且 100%，尚未分享）→ ${esc(desc)}</li>
+            <li><b>不分享</b> ${esc(ex)}</li>
+            ${groups ? `<li><b>分目录</b> ${groups}</li>` : ''}
+          </ul>
+          <p class="info">分享的是任务的下载结果（文件夹移动过也没关系），按添加时间先后分批，每个分享长期有效、每个最多 ${per} 个种子；
+          新建后 115 要处理一段时间（「处理中」），状态不会自动更新，可在「分享链接」里点「刷新状态」查看。</p>`;
+      }
       $('#share-options').hidden = false;
-      $('#share-ok').disabled = !pv.total;
+      $('#share-ok').disabled = !share.preview.total;
     } catch (e) {
       $('#share-summary').innerHTML = `<p class="warn">预演失败：${esc(e.message)}</p>`;
     }
@@ -558,26 +630,21 @@
   async function runShare() {
     const code = $('#share-code').value.trim(), per = shareBatchSize();
     if (code && !/^[A-Za-z0-9]{4}$/.test(code)) { toast('提取码需为 4 位字母或数字', 'warn'); return; }
+    const single = share.mode === 'single';
     S.shareCode = code; S.shareBatch = per; S.save();
     $('#share-ok').hidden = true; $('#share-cancel').textContent = '后台继续'; $('#share-options').hidden = true;
     $('#share-progress').hidden = false;
     state.busy = true; updateSelInfo();
     const log = $('#share-log');
+    share.okHashes = [];
     try {
-      const r = await api('/api/share', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ wp_path_id: saveDirId(), receive_code: code, per_share: per }) });
-      const reader = r.body.getReader(); const dec = new TextDecoder(); let buf = '';
-      while (true) {
-        const { value, done } = await reader.read(); if (done) break;
-        buf += dec.decode(value, { stream: true });
-        let i;
-        while ((i = buf.indexOf('\n')) >= 0) {
-          const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
-          if (line) handleShareEvent(JSON.parse(line), log);
-        }
-      }
+      const r = await api(single ? '/api/shares/single' : '/api/share', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(single ? { btih: [...state.selection], receive_code: code } : { receive_code: code, per_share: per }) });
+      await readEvents(r, (ev) => handleShareEvent(ev, log));
     } catch (e) { log.textContent += `\n出错：${e.message}`; toast(e.message, 'error', 10000); }
     finally {
+      // 单独分享：建成的从选中里移除；失败 / 跳过的保留选中
+      share.okHashes.forEach((h) => state.selection.delete(h));
       state.busy = false; updateSelInfo(); $('#share-cancel').textContent = '关闭';
       loadMeta().then(() => Promise.all([loadStats(), loadList(), loadAccount(true)])).catch(() => {});
     }
@@ -587,12 +654,14 @@
       log.textContent += ev.message + '\n';
     } else if (ev.type === 'start') {
       share.total = ev.total; share.done = 0;
-      log.textContent += `开始：${ev.total} 个种子，${ev.shares} 个分享\n`;
+      const ex = excludedText(ev.excluded);
+      log.textContent += `开始：${ev.total} 个种子，${ev.shares} 个分享${ex ? `（跳过：${ex}）` : ''}\n`;
     } else if (ev.type === 'step') {
       if (ev.ok) {
         share.done += ev.count;
-        log.textContent += `✓ ${ev.count} 个种子 → ${ev.link}${ev.receive_code ? `  提取码 ${ev.receive_code}` : ''}${ev.state_text ? `（${ev.state_text}）` : ''}\n`;
-      } else log.textContent += `✗ ${ev.count} 个种子 → 失败：${ev.message}\n`;
+        if (ev.btih) share.okHashes.push(ev.btih);
+        log.textContent += `✓ ${ev.name ? `${ev.name.slice(0, 60)} → ` : `${ev.count} 个种子 → `}${ev.link}${ev.receive_code ? `  提取码 ${ev.receive_code}` : ''}${ev.state_text ? `（${ev.state_text}）` : ''}\n`;
+      } else log.textContent += `✗ ${ev.name ? `${ev.name.slice(0, 60)} → ` : `${ev.count} 个种子 → `}失败：${ev.message}\n`;
       $('#share-progress-fill').style.width = Math.round(share.done / Math.max(1, share.total) * 100) + '%';
       log.scrollTop = log.scrollHeight;
     } else if (ev.type === 'done') {
@@ -609,7 +678,8 @@
   }
   async function openSharesDialog() {
     $('#shares-dialog').showModal();
-    await loadShares(true);
+    // 只显示库里记录的状态，不去 115 查询：大分享 115 要处理很久，状态由用户点「刷新状态」时再更新
+    await loadShares(false);
   }
   async function loadShares(refresh = false) {
     const info = $('#shares-info'), ul = $('#shares-list');
@@ -619,13 +689,26 @@
       const list = d.items ? d : d.shares;  // 刷新接口把列表放在 shares 字段里
       share.items = list.items || [];
       renderShares();
-      info.textContent = refresh
-        ? `已从 115 刷新（${fmtTime(Date.now() / 1000)}）：115 上共 ${d.total} 个分享，其中本工具创建 ${list.count} 个${d.missing ? `，${d.missing} 个在 115 上已找不到` : ''}`
-        : `本工具创建的分享 ${list.count} 个`;
+      const checked = Math.max(0, ...share.items.map((s) => num(s.checked_at)));
+      info.textContent = sharesSummary(list, refresh ? d : null);
     } catch (e) {
       info.textContent = '加载失败：' + e.message;
       if (share.items.length) renderShares();
     }
+  }
+  // 可认领 / 可提交 = 分享状态正常且不含对匿名访客隐藏的文件（have_vio_file，点「刷新状态」时从 115 读取）
+  function sharesSummary(list, d) {
+    const it = list.items || [];
+    const claimOk = it.filter((s) => s.claim_ok).length, vio = it.filter((s) => s.have_vio === 1).length;
+    const pending = it.filter((s) => s.active && s.have_vio === -1).length;
+    const checked = Math.max(0, ...it.map((s) => num(s.checked_at)));
+    const parts = [`可认领 ${claimOk} 个（分享正常且不含隐藏文件）`];
+    if (vio) parts.push(`含隐藏文件 ${vio} 个（别人下不全，不能认领，也不在提交内容里）`);
+    if (pending) parts.push(`${pending} 个还没读取隐藏文件标记，点「刷新状态」`);
+    const head = d
+      ? `已从 115 刷新（${fmtTime(Date.now() / 1000)}）：115 上共 ${d.total} 个分享，其中本工具创建 ${list.count} 个${d.missing ? `，${d.missing} 个在 115 上已找不到` : ''}`
+      : `本工具创建的分享 ${list.count} 个${checked ? ` · 状态更新于 ${ago(checked)}` : ''}`;
+    return `${head} · ${parts.join('，')}`;
   }
   function renderShares() {
     const ul = $('#shares-list'), items = share.items;
@@ -633,22 +716,28 @@
       ul.innerHTML = '<li class="empty">还没有创建分享。点「创建分享」把已 100% 下载完成的种子分批分享。</li>';
     } else {
       const st = (s) => s.share_group === 'invalid' ? 'sh-invalid' : (s.share_state === 0 ? 'st-waiting' : 'st-finished');
+      const extra = (s) => s.have_vio === 1
+        ? '<span class="badge sh-invalid" title="含被 115 对匿名访客隐藏的文件：别人下不全，不能认领，也不在提交内容里">含隐藏文件</span>'
+        : (s.claim_ok ? '<span class="ok" title="分享正常且不含隐藏文件">✓ 可认领</span>'
+          : (s.active && s.have_vio === -1 ? '<span class="dim" title="还没从 115 读取隐藏文件标记，点「刷新状态」">未检查</span>' : ''));
       ul.innerHTML = items.map((s) => `
         <li class="share-item${s.active ? '' : ' invalid'}" data-code="${esc(s.share_code)}">
           <div class="share-head">
             <button class="sharelink" data-link="${esc(s.link)}" title="点击复制分享链接">${esc(s.share_url.replace(/^https?:\/\//, ''))}</button>
             <span class="h">提取码 ${esc(s.receive_code || '无')}</span>
             <span class="badge ${st(s)}">${esc(s.share_state_text || (state.meta.share_labels || {})[s.share_group] || '')}</span>
+            ${extra(s)}
             <span class="info">${s.torrent_count} 个种子 · ${fmtBytes(s.file_size)} · ${fmtTime(s.created_at)}</span>
             <span class="spacer"></span>
-            ${s.active ? `<button class="btn tiny" data-copytext="${esc(s.share_code)}" title="复制这个分享的提交文本：链接、提取码、包含的种子清单">复制清单</button>` : ''}
+            ${s.claim_ok ? `<button class="btn tiny" data-copytext="${esc(s.share_code)}" title="复制这个分享的提交文本：链接、提取码、包含的种子清单">复制清单</button>` : ''}
             <button class="btn tiny" data-toggle="${esc(s.share_code)}">查看种子</button>
           </div>
           <ul class="share-torrents" hidden></ul>
         </li>`).join('');
     }
-    const active = items.filter((s) => s.active).length;
-    $('#shares-copy').disabled = !active; $('#shares-submit').disabled = !active; $('#shares-download').disabled = !active;
+    // 链接和提交内容只取可认领的分享（正常且不含隐藏文件）
+    const ok = items.filter((s) => s.claim_ok).length;
+    $('#shares-copy').disabled = !ok; $('#shares-submit').disabled = !ok; $('#shares-download').disabled = !ok;
   }
   // 提交文本（给 SaveAnna「批量上传」）由后端生成：链接、提取码、包含的种子清单
   async function copyShareText(code) {
@@ -717,6 +806,8 @@
       tr.classList.toggle('sel', e.target.checked); updateSelInfo();
     };
     $('#rows').onclick = (e) => {
+      const one = e.target.closest('button[data-share-one]');
+      if (one) { shareOne(one.dataset.shareOne); return; }
       const btn = e.target.closest('button.copy'); if (!btn) return;
       navigator.clipboard.writeText(btn.dataset.magnet).then(() => toast('磁力链接已复制', 'ok', 2000)).catch(() => toast('复制失败', 'error'));
     };
@@ -764,11 +855,12 @@
     $('#dir-cancel').onclick = () => $('#dir-dialog').close();
     $('#dir-pick').onclick = pickDir;
     // 创建分享对话框
-    $('#btn-share').onclick = openShareDialog;
+    $('#btn-share').onclick = () => openShareDialog('batch');
+    $('#btn-share-one').onclick = () => openShareDialog('single');
     $('#btn-shares').onclick = openSharesDialog;
     let batchTimer;
     // 改每批数量后重新预演（提取码不影响预演）
-    $('#share-batch').oninput = () => { clearTimeout(batchTimer); batchTimer = setTimeout(() => { if (!state.busy) loadSharePreview(); }, 400); };
+    $('#share-batch').oninput = () => { clearTimeout(batchTimer); batchTimer = setTimeout(() => { if (!state.busy && share.mode === 'batch') loadSharePreview(); }, 400); };
     $('#share-code').oninput = (e) => { S.shareCode = e.target.value.trim(); S.save(); };
     $('#share-ok').onclick = runShare;
     $('#share-cancel').onclick = () => $('#share-dialog').close();
@@ -777,8 +869,8 @@
     // 分享链接对话框
     $('#shares-refresh').onclick = () => { if (!state.busy) loadShares(true); };
     $('#shares-copy').onclick = () => {
-      const active = share.items.filter((s) => s.active);
-      if (active.length) copyText(active.map((s) => s.link).join('\n'), `已复制 ${active.length} 条分享链接`);
+      const ok = share.items.filter((s) => s.claim_ok);
+      if (ok.length) copyText(ok.map((s) => s.link).join('\n'), `已复制 ${ok.length} 条分享链接`);
     };
     $('#shares-submit').onclick = () => { if (!state.busy) copyShareText(''); };
     $('#shares-download').onclick = () => {
