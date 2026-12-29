@@ -151,14 +151,17 @@ def test_share_endpoints_request_shape(tmp_path):
             assert f["receive_code"] == ["1a2b"]
             return httpx.Response(200, json={"state": True, "data": {"share_code": "abc", "receive_code": "1a2b"}})
         assert request.url.path == "/share/slist"
-        assert p == {"offset": "0", "limit": "100", "show_cancel_share": "1", "share_state": "0"}
-        return httpx.Response(200, json={"state": True, "count": 2, "list": [{"share_code": "a"}, {"share_code": "b"}]})
+        assert p == {"offset": "0", "limit": "500", "show_cancel_share": "1", "share_state": "0", "format": "json"}
+        # 列表条目只在含隐藏文件时带 have_vio_file=1，不带 = 不含
+        return httpx.Response(200, json={"state": True, "count": 2, "list": [{"share_code": "a"},
+                                                                               {"share_code": "b", "have_vio_file": 1}]})
 
     c = make_client(tmp_path, handler)
     assert c.share_send(["11", "22", "33"])["share_code"] == "abc"
     assert c.share_update("abc", "1a2b")["receive_code"] == "1a2b"
     d = c.share_list(0)
     assert d["count"] == 2 and [i["share_code"] for i in d["items"]] == ["a", "b"]
+    assert [i["have_vio_file"] for i in d["items"]] == [0, 1]
 
 
 def test_share_edge_cases(tmp_path):
@@ -171,22 +174,16 @@ def test_share_edge_cases(tmp_path):
         make_client(tmp_path, lambda r: httpx.Response(200, json={"state": True, "data": {"foo": 1}})).share_send(["1"])
 
 
-def test_share_have_vio(tmp_path):
-    """share/snap 的 shareinfo.have_vio_file：1 含对匿名访客隐藏的文件，0 不含，没有这个字段 → -1。"""
-    def handler(request):
-        assert dict(request.url.params) == {"share_code": "abc", "cid": "0", "limit": "1", "offset": "0"}
-        assert request.headers["cookie"].startswith("UID=123_abc")
-        flag = FLAGS.pop(0)
-        return httpx.Response(200, json={"state": True, "data": {"shareinfo": {"have_vio_file": flag} if flag is not None else {},
-                                                                 "count": 0, "list": []}})
-    FLAGS = [1, "0", None]
-    c = make_client(tmp_path, handler)
-    assert [c.share_have_vio("abc") for _ in range(3)] == [1, 0, -1]
-    # 分享不存在 / 已失效：state=false → ApiError115
-    c2 = make_client(tmp_path, lambda r: httpx.Response(200, json={"state": False, "error": "链接不存在"}))
-    with pytest.raises(client115.ApiError115) as ei:
-        c2.share_have_vio("abc")
-    assert "链接不存在" in str(ei.value)
+def test_share_fields_fills_link_from_code():
+    """updateshare 的响应里没有 share_url：链接 = 前缀 + 分享码，缺了按分享码补；115 给了就用 115 的；
+    连分享码都没有（updateshare 的响应就是这样）就不补，免得拼出个空链接盖掉已有的。"""
+    assert client115.share_fields({"share_code": "abc"})["share_url"] == "https://115cdn.com/s/abc"
+    assert client115.share_fields({"share_code": "abc", "share_url": "https://115cdn.com/s/abc?password=1a2b"})["share_url"] \
+        == "https://115cdn.com/s/abc?password=1a2b"
+    assert client115.share_fields({"share_ex_time": -1})["share_url"] == ""
+    # share/send 的大小字段叫 total_size，slist 叫 file_size
+    assert client115.share_fields({"share_code": "abc", "total_size": 5})["file_size"] == 5
+    assert client115.share_fields({"share_code": "abc", "total_size": 5, "file_size": 7})["file_size"] == 7
 
 
 def test_list_entries_requests_files_and_folders(tmp_path):

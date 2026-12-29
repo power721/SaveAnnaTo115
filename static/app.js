@@ -32,12 +32,14 @@
     wpPathName: LS.get('wp_path_name', ''),
     shareCode: LS.get('share_code', null),  // null = 还没存过（用环境变量默认值）；'' = 用户故意留空
     shareBatch: clamp(num(LS.get('share_batch', 10)), 1, 100),
+    hiddenHint: LS.get('hidden_hint', ''),  // 已点关闭的 115 同步警告原文；警告内容变了会重新显示
     save() {
       LS.set('page_size', this.pageSize); LS.set('max_pages', this.maxPages); LS.set('auto', this.auto ? '1' : '0');
       LS.set('full_sync', this.fullSync ? '1' : '0');
       LS.set('table_size', this.tableSize); LS.set('wp_path_id', this.wpPathId); LS.set('wp_path_name', this.wpPathName);
       if (this.shareCode !== null) LS.set('share_code', this.shareCode);
       LS.set('share_batch', this.shareBatch);
+      LS.set('hidden_hint', this.hiddenHint);
     },
   };
   function clamp(v, lo, hi) { v = num(v); return v ? Math.min(hi, Math.max(lo, v)) : lo; }
@@ -153,8 +155,10 @@
       parts.push(`拉取 ${m.pages_fetched} 页，SaveAnna ${m.tasks_kept} 条` + (m.mode === 'incremental' ? `（${m.tasks_changed ?? 0} 条有变化）` : ''));
     }
     const info = $('#s115-info');
-    if (m.hint) info.innerHTML = `<span class="warn">⚠️ ${esc(m.hint)}</span>${parts.length ? ' · ' + esc(parts.join(' · ')) : ''}`;
-    else info.textContent = parts.join(' · ');
+    if (m.hint && m.hint !== S.hiddenHint) {
+      info.innerHTML = `<span class="warn">⚠️ ${esc(m.hint)}<button type="button" class="hint-close" title="关闭这条警告，直到内容变化" aria-label="关闭警告">×</button></span>${parts.length ? ' · ' + esc(parts.join(' · ')) : ''}`;
+      info.querySelector('.hint-close').onclick = () => { S.hiddenHint = m.hint; S.save(); render115Info(); };
+    } else info.textContent = parts.join(' · ');
   }
   async function loadStats() {
     state.stats = await getJSON('/api/stats');
@@ -242,7 +246,7 @@
     if (item.share.claim_ok) return ' <span class="ok" title="分享正常且不含隐藏文件，可认领">✓ 可认领</span>';
     return '';
   }
-  // 分享列：未分享 / 链接徽标（点击复制「链接?password=提取码」）/ 已失效
+  // 分享列：未分享 / 分享码徽标（点击复制「链接?password=提取码」）/ 已失效
   function shareCell(item) {
     const s = item.share;
     if (!s) return '<span class="dim" title="尚未创建分享">–</span>';
@@ -250,7 +254,7 @@
       return `<span class="badge sh-invalid" title="分享已失效（${esc(s.state_text || '已取消 / 违规 / 过期')}），下次「创建分享」时会重新分享">已失效</span>`;
     }
     const code = s.receive_code ? ` · 提取码 ${esc(s.receive_code)}` : '';
-    return `<button class="sharelink" data-link="${esc(s.link)}" title="点击复制分享链接${code}">${esc(s.url.replace(/^https?:\/\//, ''))}</button>${claimMark(item)}`
+    return `<button class="sharelink" data-link="${esc(s.link)}" title="点击复制分享链接${code}">${esc(s.share_code)}</button>${claimMark(item)}`
       + (s.state === 0 ? '<div class="warn" title="115 审核中，审核通过后链接可访问">处理中</div>' : '');
   }
   // 单独分享按钮：115 已 100% 下载完成，且还没分享、分享已失效、或所在分享含隐藏文件
@@ -569,8 +573,8 @@
     const X = share.mode === 'single' ? (state.meta.single_labels || {}) : (state.meta.excluded_labels || {});
     return Object.entries(ex || {}).filter(([, v]) => v).map(([k, v]) => `${X[k] || k} ${v}`).join('、');
   };
-  function copyText(text, msg) {
-    navigator.clipboard.writeText(text).then(() => toast(msg, 'ok', 3000)).catch(() => toast('复制失败', 'error'));
+  function copyText(text, msg, kind = 'ok', ms = 3000) {
+    navigator.clipboard.writeText(text).then(() => toast(msg, kind, ms)).catch(() => toast('复制失败', 'error'));
   }
   async function openShareDialog(mode = 'batch') {
     if (state.busy) return;
@@ -723,7 +727,7 @@
       ul.innerHTML = items.map((s) => `
         <li class="share-item${s.active ? '' : ' invalid'}" data-code="${esc(s.share_code)}">
           <div class="share-head">
-            <button class="sharelink" data-link="${esc(s.link)}" title="点击复制分享链接">${esc(s.share_url.replace(/^https?:\/\//, ''))}</button>
+            <button class="sharelink" data-link="${esc(s.link)}" title="点击复制分享链接 · 提取码 ${esc(s.receive_code || '无')}">${esc(s.share_code)}</button>
             <span class="h">提取码 ${esc(s.receive_code || '无')}</span>
             <span class="badge ${st(s)}">${esc(s.share_state_text || (state.meta.share_labels || {})[s.share_group] || '')}</span>
             ${extra(s)}
@@ -811,10 +815,13 @@
       const btn = e.target.closest('button.copy'); if (!btn) return;
       navigator.clipboard.writeText(btn.dataset.magnet).then(() => toast('磁力链接已复制', 'ok', 2000)).catch(() => toast('复制失败', 'error'));
     };
-    // 分享链接徽标（表格里和分享列表里都有）：点击复制
+    // 分享码徽标（表格里和分享列表里都有）：按钮只显示分享码，点击复制「链接?password=提取码」
     document.addEventListener('click', (e) => {
       const b = e.target.closest('button.sharelink'); if (!b) return;
-      copyText(b.dataset.link, '分享链接已复制（含提取码）');
+      const link = b.dataset.link;
+      // 不带提取码的只会是早期版本没记下提取码的旧记录：「刷新状态」从 115 拉取后就有了
+      if (/[?&]password=/.test(link)) copyText(link, '分享链接已复制（含提取码）');
+      else copyText(link, '链接已复制，但这条旧记录还没有提取码：请在分享对话框点「刷新状态」后再复制', 'warn', 6000);
     });
     $('#btn-select-all').onclick = async () => {
       try {

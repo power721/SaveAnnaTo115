@@ -51,6 +51,7 @@ SHARE_BATCH_RANGE = (1, 100)
 # 分享提取码的默认值；留空 = 不修改，沿用 115 自动生成的提取码
 SHARE_CODE = _env("SAVEANNA_SHARE_CODE", "").strip()
 SHARE_DURATION = -1  # -1 = 长期有效
+SHARE_LINK_BASE = "https://115cdn.com/s/"  # 分享链接 = 这个前缀 + 分享码（115 的 updateshare 响应里不给链接）
 SHARE_MAX_ERRORS = 30  # 创建分享失败这么多次就中止（整批失败会对半拆分重试，防止全局性错误无限拆下去）
 SHARE_LIST_MAX = 5000  # 刷新分享状态时最多翻阅多少条 115 分享记录
 

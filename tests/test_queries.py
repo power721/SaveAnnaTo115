@@ -213,3 +213,18 @@ def test_share_text_lists_torrents_per_clean_share(conn):
     assert queries.share_text(conn) == ""
     conn.execute("UPDATE shares SET share_state = 1, have_vio = -1 WHERE share_code = 's1'")  # 还没读取过标记
     assert queries.share_text(conn) == ""
+
+
+def test_init_db_fills_missing_share_links(tmp_path):
+    """早期版本把 updateshare（不返回链接）的空 share_url 写进了库：init_db 按分享码补上链接，已有的不动。"""
+    path = tmp_path / "legacy.db"
+    db.init_db(path)
+    c = db.connect(path)
+    db.upsert_shares(c, [{"share_code": "a1", "share_url": "", "created_at": 1},
+                         {"share_code": "a2", "share_url": "https://example.invalid/s/a2", "created_at": 1}])
+    c.close()
+    db.init_db(path)
+    c = db.connect(path)
+    assert dict(c.execute("SELECT share_code, share_url FROM shares").fetchall()) == {
+        "a1": "https://115cdn.com/s/a1", "a2": "https://example.invalid/s/a2"}
+    c.close()

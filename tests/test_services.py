@@ -293,11 +293,15 @@ def test_share_stream_batches_records_and_events(conn, no_sleep):
     done = events[-1]
     assert done["summary"] == {"created": 2, "shared": 4, "failed": 0} and done["errors"] == []
     assert [(s["share_code"], s["count"]) for s in done["shares"]] == [("code1", 3), ("code2", 1)]
-    rows = conn.execute("SELECT share_code, receive_code, share_state, share_state_text, wp_path_id, created_at "
+    rows = conn.execute("SELECT share_code, share_url, receive_code, share_ex_time, share_duration, file_size, "
+                        "share_state, share_state_text, wp_path_id, created_at "
                         "FROM shares WHERE share_code LIKE 'code%' ORDER BY share_code").fetchall()
-    assert [(r[0], r[1], r[2], r[3], r[4]) for r in rows] == [
-        ("code1", "1a2b", 0, "处理中", "100"), ("code2", "1a2b", 0, "处理中", "100")]
-    assert all(r[5] > 0 for r in rows)
+    # updateshare 不回链接、不回显提取码：链接按分享码补，自定义提取码照记，不能被空值冲掉；改成长期成功后
+    # 有效期记为长期（share/send 报的默认 15 天作废）；大小取 share/send 的 total_size
+    assert [tuple(r)[:9] for r in rows] == [
+        ("code1", "https://115cdn.com/s/code1", "1a2b", -1, -1, 1234, 0, "处理中", "100"),
+        ("code2", "https://115cdn.com/s/code2", "1a2b", -1, -1, 1234, 0, "处理中", "100")]
+    assert all(r[9] > 0 for r in rows)
     items = {r[0]: r[1] for r in conn.execute("SELECT btih, share_code FROM share_items")}
     assert items == {ids["ok"][0]: "code1", ids["ok"][1]: "code1", ids["ok"][2]: "code1",
                      ids["sh"]: "old1", ids["inv"]: "code2"}  # e 的记录从已失效的 old2 改到新的 code2
@@ -305,6 +309,29 @@ def test_share_stream_batches_records_and_events(conn, no_sleep):
     # 再跑一次：都已在有效分享里，没有可分享的
     events = list(services.share_stream(conn, client))
     assert events[-1]["summary"] == {"created": 0, "shared": 0, "failed": 0} and len(client.sent) == 2
+
+
+def test_one_share_when_115_omits_link_and_code(conn):
+    """真实的 115：share/send 不一定回链接，updateshare 不回链接也不回显提取码（2026-12-29 实测，库里 71 条
+    分享的链接、提取码全被冲成了空）。链接按分享码补；设了自定义提取码就以它为准，没设就保留 share/send 给的。"""
+    class Bare115:
+        codes = iter(["abc123", "abc124"])
+
+        def share_send(self, fids):
+            return {"share_code": next(self.codes), "receive_code": "sys0"}
+
+        def share_update(self, code, receive_code="", share_duration=-1):
+            return {"share_ex_time": -1}
+
+    client = Bare115()
+    rec = services._one_share(conn, client, [services.ShareTarget("a" * 40, "n", "f1", 1, 1)], "1a2b")
+    assert services._public_share(rec) == {"share_code": "abc123", "url": "https://115cdn.com/s/abc123",
+                                           "link": "https://115cdn.com/s/abc123?password=1a2b",
+                                           "receive_code": "1a2b", "state_text": "处理中"}
+    rec = services._one_share(conn, client, [services.ShareTarget("b" * 40, "n", "f2", 1, 1)], "")
+    assert (rec["share_url"], rec["receive_code"], rec["share_ex_time"]) == ("https://115cdn.com/s/abc124", "sys0", -1)
+    assert [tuple(r) for r in conn.execute("SELECT share_url, receive_code FROM shares ORDER BY share_code")] == [
+        ("https://115cdn.com/s/abc123", "1a2b"), ("https://115cdn.com/s/abc124", "sys0")]
 
 
 def test_share_groups_by_task_save_dir(conn, no_sleep):
@@ -546,37 +573,40 @@ def test_refresh_shares_updates_only_own_shares_and_reads_vio_flag(conn):
          "share_state": 0, "share_state_text": "处理中", "created_at": 1},
         {"share_code": "mine2", "share_url": "https://115cdn.com/s/mine2", "receive_code": "1a2b",
          "share_state": 0, "share_state_text": "处理中", "created_at": 2}], created_at=1)
+    # 列表条目只在含对匿名访客隐藏的文件时带 have_vio_file=1；personal 是用户的个人分享，不入库
     client = Fake115(remote=[
         {"share_code": "mine1", "share_url": "https://115cdn.com/s/mine1", "receive_code": "1a2b",
          "share_duration": "-1", "share_ex_time": "-1", "share_state": 1, "share_state_text": "正常",
-         "folder_count": "3", "file_size": 123, "create_time": 1700000000},
+         "folder_count": "3", "file_size": 123, "create_time": 1700000000, "have_vio_file": 1},
         {"share_code": "personal", "share_url": "https://115cdn.com/s/personal", "receive_code": "9999",
          "share_state": 1, "share_state_text": "正常"},
     ])
-    client.vio = {"mine1": 1}  # 含对匿名访客隐藏的文件
     r = services.refresh_shares(conn, client)
     assert r == {"total": 2, "updated": 1, "missing": 1, "vio": 1}
     rows = {r[0]: (r[1], r[2], r[3], r[4]) for r in conn.execute(
         "SELECT share_code, share_state, share_state_text, created_at, have_vio FROM shares")}
-    # personal 是用户的个人分享，不入库；mine2 在 115 上找不到，保持原状（标记也还是 -1 未读取）
+    # mine2 在 115 上找不到，保持原状（标记也还是 -1 未读取）
     assert rows == {"mine1": (1, "正常", 1, 1), "mine2": (0, "处理中", 2, -1)}
     assert conn.execute("SELECT folder_count, checked_at FROM shares WHERE share_code = 'mine1'").fetchone()[0] == 3
     assert conn.execute("SELECT checked_at FROM shares WHERE share_code = 'mine1'").fetchone()[0] > 0
-    assert client.calls == [("share_list", 0), ("share_have_vio", "mine1")]  # 只给有效分享读标记
-    # 某个分享读不到标记（比如还在处理中）：保留原值，不影响别的
-    client.fail["share_have_vio"] = client115.ApiError115("share/snap", "系统错误")
-    r = services.refresh_shares(conn, client)
-    assert r["vio"] == 0 and conn.execute("SELECT have_vio FROM shares WHERE share_code = 'mine1'").fetchone()[0] == 1
+    # 只拉列表：状态和标记都从列表里取，不逐个查询（share/snap 连续几十次会被 115 限流）
+    assert client.calls == [("share_list", 0)]
+    # 标记跟着列表变：分享不再含隐藏文件、又被取消了 → 0 / 已取消
+    del client.remote[0]["have_vio_file"]
+    client.remote[0].update(share_state=4, share_state_text="已取消")
+    assert services.refresh_shares(conn, client)["vio"] == 0
+    assert conn.execute("SELECT share_state, have_vio FROM shares WHERE share_code = 'mine1'").fetchone()[:] == (4, 0)
+    # 分享超过一页（500 条）时接着翻页
+    client.remote = [{"share_code": f"p{i}", "share_state": 1} for i in range(1000)] + [
+        {"share_code": "mine1", "share_state": 1, "have_vio_file": 1}]
+    n = len(client.calls)
+    assert services.refresh_shares(conn, client) == {"total": 1001, "updated": 1, "missing": 1, "vio": 1}
+    assert [c for c in client.calls[n:]] == [("share_list", 0), ("share_list", 500), ("share_list", 1000)]
+    assert conn.execute("SELECT have_vio FROM shares WHERE share_code = 'mine1'").fetchone()[0] == 1
     # 登录失效：直接抛出
-    client.fail["share_have_vio"] = client115.LoginExpired("share/snap", "Cookie 已失效")
+    client.fail["share_list"] = client115.LoginExpired("share/slist", "Cookie 已失效")
     with pytest.raises(client115.LoginExpired):
         services.refresh_shares(conn, client)
-    # 分享已取消（状态 4）就不再读标记
-    del client.fail["share_have_vio"]
-    client.remote[0].update(share_state=4, share_state_text="已取消")
-    n = len(client.calls)
-    assert services.refresh_shares(conn, client)["vio"] == 0
-    assert [c for c in client.calls[n:]] == [("share_list", 0)]
     # 库里没有分享记录时不请求 115
     conn.execute("DELETE FROM shares")
     n = len(client.calls)

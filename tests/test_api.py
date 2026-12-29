@@ -198,8 +198,8 @@ def test_share_preview_stream_and_shares(client):
     r = client.get("/api/shares/text", params={"download": True})
     assert "attachment" in r.headers["content-disposition"] and "saveanna-shares-" in r.headers["content-disposition"]
 
-    # 分享含对匿名访客隐藏的文件：不能认领，也不进提交文本
-    fake.vio = {"code1": 1}
+    # 分享含对匿名访客隐藏的文件（列表条目带 have_vio_file=1）：不能认领，也不进提交文本
+    fake.remote[0]["have_vio_file"] = 1
     r = client.post("/api/shares/refresh").json()
     assert r["vio"] == 1 and r["shares"]["items"][0]["claim_ok"] is False
     s = client.get("/api/stats").json()

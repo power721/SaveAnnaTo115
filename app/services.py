@@ -477,6 +477,14 @@ def share_preview(conn: sqlite3.Connection, client: client115.Client115,
             "groups": list(groups.values()), "excluded": plan["excluded"], "pages": plan["pages"]}
 
 
+def _merge_share(record: dict, fields: dict) -> None:
+    """用 115 接口返回的字段更新分享记录：只覆盖接口带了值的字段。
+
+    ``share/updateshare`` 的响应只有部分字段（没有链接，也不回显提取码），整体覆盖会把 share/send 拿到的值清空。
+    """
+    record.update({k: v for k, v in fields.items() if v})
+
+
 def _one_share(conn: sqlite3.Connection, client: client115.Client115, items: list[ShareTarget],
                receive_code: str) -> dict:
     """创建一个分享并入库：share/send → updateshare（长期 + 提取码）。
@@ -489,11 +497,13 @@ def _one_share(conn: sqlite3.Connection, client: client115.Client115, items: lis
     code = str(sent.get("share_code") or "")
     record = {**client115.share_fields(sent), "share_code": code, "wp_path_id": items[0].wp_path_id,
               "created_at": now, "count": len(items)}
-    record["share_url"] = record["share_url"] or f"https://115cdn.com/s/{code}"
     rows = [{"btih": it.btih, "share_code": code, "cid": it.fid, "name": it.name} for it in items]
     try:
-        record.update(client115.share_fields(client.share_update(code, receive_code)))
-        record["share_code"] = code
+        _merge_share(record, client115.share_fields(client.share_update(code, receive_code)))
+        if receive_code:
+            record["receive_code"] = receive_code  # updateshare 不回显提取码：设了自定义提取码就以它为准
+        # updateshare 成功 = 已改为长期有效（它也不回显）：share/send 报的默认 15 天作废
+        record["share_duration"] = record["share_ex_time"] = config.SHARE_DURATION
         if not record["share_state_text"]:
             record["share_state_text"] = "处理中" if record["share_state"] == 0 else record["share_state_text"]
     except (client115.ApiError115, client115.CookieError) as e:
@@ -737,33 +747,25 @@ def share_single_stream(conn: sqlite3.Connection, client: client115.Client115, b
 def refresh_shares(conn: sqlite3.Connection, client: client115.Client115) -> dict:
     """用 115 刷新本工具创建的分享的状态（处理中 → 正常 / 违规 / 已取消 ...）。只读 115。
 
-    只在用户点「刷新状态」时调用：大分享 115 要处理很久，不做自动轮询。同时读取每个有效分享的
-    have_vio_file：115 会把判为违规的文件对匿名访客隐藏（本人登录看是完整的），这种分享里的种子
-    别人下不全，不能认领。
+    只在用户点「刷新状态」时调用：大分享 115 要处理很久，不做自动轮询。一次拉分享列表（每页 500 条），
+    状态、提取码、大小和 have_vio_file 都从列表里取，不逐个查询（share/snap 连续几十次就会被 115 限流）。
+    115 会把判为违规的文件对匿名访客隐藏（本人登录看是完整的），这种分享里的种子别人下不全，不能认领。
     """
     known = {r[0] for r in conn.execute("SELECT share_code FROM shares")}
     if not known:
         return {"total": 0, "updated": 0, "missing": 0, "vio": 0}
-    now, seen, offset, total, vio = int(time.time()), set(), 0, 0, 0
+    now, seen, flags, offset, total = int(time.time()), set(), {}, 0, 0
     while True:
         d = client.share_list(offset)
         updates = [it for it in d["items"] if it["share_code"] in known]
         seen.update(it["share_code"] for it in updates)
+        for it in updates:  # 列表里只有含隐藏文件的分享才带 have_vio_file=1，不带 = 不含
+            flags[it["share_code"]] = 1 if it["have_vio_file"] == 1 else 0
         if updates:
             db.upsert_shares(conn, updates, checked_at=now)
         total, offset = d["count"], offset + len(d["items"])
         if not d["items"] or offset >= total or offset >= config.SHARE_LIST_MAX:
             break
-    for code in sorted(seen):
-        state = conn.execute("SELECT share_state FROM shares WHERE share_code = ?", (code,)).fetchone()[0]
-        if state not in SHARE_ACTIVE_STATES:
-            continue  # 已取消 / 违规 / 过期的分享无所谓隐藏文件
-        try:
-            have_vio = client.share_have_vio(code)
-        except (client115.ApiError115, client115.CookieError) as e:
-            if isinstance(e, (client115.LoginExpired, client115.CookieError)):
-                raise
-            continue  # 单个分享查不到标记就保留原值，不影响其它分享
-        vio += int(have_vio == 1)
+    for code, have_vio in flags.items():
         db.set_share_vio(conn, code, have_vio, now)
-    return {"total": total, "updated": len(seen), "missing": len(known - seen), "vio": vio}
+    return {"total": total, "updated": len(seen), "missing": len(known - seen), "vio": sum(flags.values())}

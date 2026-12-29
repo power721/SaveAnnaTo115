@@ -115,6 +115,8 @@ def init_db(db_path: Any = None) -> None:
         for table, column, ddl in MIGRATIONS:
             if column not in {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+        # 早期版本把 updateshare（不返回链接）的空 share_url 写进了库：链接就是前缀加分享码，补上
+        conn.execute("UPDATE shares SET share_url = ? || share_code WHERE share_url = ''", (config.SHARE_LINK_BASE,))
         conn.commit()
 
 

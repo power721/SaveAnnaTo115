@@ -52,7 +52,6 @@ class Fake115:
         self.remote = remote or []
         self.sent: list[list[str]] = []      # 每次 share_send 的 file_ids
         self.codes: dict[str, str] = {}      # share_code → updateshare 设置的提取码
-        self.vio: dict[str, int] = {}        # share_code → have_vio_file（缺省 0 = 不含隐藏文件）
 
     def _maybe(self, name):
         if name in self.fail:
@@ -107,28 +106,26 @@ class Fake115:
         self._maybe("share_send")
         self.sent.append([str(f) for f in file_ids])
         code = f"code{len(self.sent)}"
+        # 和真实的 share/send 一样：带分享码、链接、提取码、total_size，有效期是默认的 15 天（之后由 updateshare 改）
         return {"share_code": code, "share_url": f"https://115cdn.com/s/{code}", "receive_code": "sys0",
-                "share_title": "等个文件(夹)"}
+                "share_title": "等个文件(夹)", "total_size": 1234, "file_count": 1, "folder_count": 0,
+                "share_ex_duration": "15天", "share_ex_time": 1799840209, "share_command": f"/{code}-sys0/"}
 
     def share_update(self, share_code, receive_code="", share_duration=-1):
         self.calls.append(("share_update", share_code, receive_code, share_duration))
         self._maybe("share_update")
         if receive_code:
             self.codes[share_code] = receive_code
-        # 和 115 一样不带 share_state：新建的分享记为「处理中」，之后由刷新状态更新
-        return {"share_code": share_code, "share_url": f"https://115cdn.com/s/{share_code}",
-                "receive_code": receive_code or self.codes.get(share_code, "sys0"), "share_ex_time": -1}
+        # 和真实的 115 一样只回部分字段：没有链接，设置成功也不回显提取码，也不带 share_state（新建的分享
+        # 记为「处理中」）——链接按分享码补、提取码按设置的记，状态之后由刷新状态更新
+        return {"share_code": share_code, "share_ex_time": -1}
 
-    def share_list(self, offset=0, limit=100):
+    def share_list(self, offset=0, limit=500):
         self.calls.append(("share_list", offset))
         self._maybe("share_list")
+        # 和真实客户端一样把条目整理成统一字段（没带的补 0 / 空串）
         return {"count": len(self.remote), "offset": offset, "limit": limit,
-                "items": self.remote[offset:offset + limit]}
-
-    def share_have_vio(self, share_code):
-        self.calls.append(("share_have_vio", share_code))
-        self._maybe("share_have_vio")
-        return self.vio.get(share_code, 0)
+                "items": [client115.share_fields(it) for it in self.remote[offset:offset + limit]]}
 
 
 @pytest.fixture

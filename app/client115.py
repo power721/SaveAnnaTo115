@@ -71,15 +71,19 @@ def uid_from_cookie(jar: dict[str, str]) -> str:
 
 
 def share_fields(d: dict) -> dict:
-    """把 115 分享接口里的一个分享（shareinfo 的 data 或 slist 的一条）整理成统一字段。"""
+    """把 115 分享接口里的一个分享（shareinfo 的 data 或 slist 的一条）整理成统一字段。
+
+    ``share/updateshare`` 的响应里没有 ``share_url``：链接就是前缀加分享码，缺了按分享码补上（没有分享码就不补）。
+    """
     def integer(key: str) -> int:
         try:
             return int(d.get(key) or 0)
         except (TypeError, ValueError):
             return 0
+    code = str(d.get("share_code") or "")
     return {
-        "share_code": str(d.get("share_code") or ""),
-        "share_url": str(d.get("share_url") or ""),
+        "share_code": code,
+        "share_url": str(d.get("share_url") or "") or (config.SHARE_LINK_BASE + code if code else ""),
         "receive_code": str(d.get("receive_code") or ""),
         "share_duration": integer("share_duration"),
         "share_ex_time": integer("share_ex_time"),
@@ -87,7 +91,8 @@ def share_fields(d: dict) -> dict:
         "share_state_text": str(d.get("share_state_text") or ""),
         "share_title": str(d.get("share_title") or ""),
         "folder_count": integer("folder_count"),
-        "file_size": integer("file_size"),
+        "file_size": integer("file_size") or integer("total_size"),  # share/send 叫 total_size，slist 叫 file_size
+        "have_vio_file": integer("have_vio_file"),  # slist 只在含隐藏文件时带（= 1），不带 = 不含
         "create_time": integer("create_time"),
     }
 
@@ -248,24 +253,16 @@ class Client115:
         d = self._post_form(SHARE_URL + "/updateshare", {}, data, "share/updateshare")
         return d["data"] if isinstance(d.get("data"), dict) else d
 
-    def share_list(self, offset: int = 0, limit: int = 100) -> dict:
-        """自己的全部分享（含已取消的）：{"count": 总数, "items": [分享信息...]}。"""
+    def share_list(self, offset: int = 0, limit: int = 500) -> dict:
+        """自己的全部分享（含已取消的）：{"count": 总数, "items": [分享信息...]}。一页最多 500 条。
+
+        条目里的 ``have_vio_file`` 只在分享含对匿名访客隐藏的文件时出现（= 1），不带就是不含：状态和这个标记
+        都从这里取，不要逐个调 share/snap（连续几十次就会被 115 限流，HTTP 405 持续数分钟）。
+        """
         d = self._get(SHARE_URL + "/slist", {"offset": offset, "limit": limit, "show_cancel_share": 1,
-                                              "share_state": 0}, "share/slist")
+                                              "share_state": 0, "format": "json"}, "share/slist")
         items = [share_fields(it) for it in (d.get("list") or []) if isinstance(it, dict)]
         return {"count": int(d.get("count") or 0), "offset": offset, "limit": limit, "items": items}
-
-    def share_have_vio(self, share_code: str) -> int:
-        """分享是否含被 115 判为违规、只对匿名访客隐藏的文件（share/snap 的 have_vio_file）。
-
-        本人登录看分享是完整的，别人匿名访问会少了这些文件，所以这种分享里的种子不能拿去认领。
-        返回 1 = 含隐藏文件，0 = 不含，-1 = 响应里没有这个标记。
-        """
-        d = self._get(SHARE_URL + "/snap", {"share_code": share_code, "cid": 0, "limit": 1, "offset": 0}, "share/snap")
-        data = d["data"] if isinstance(d.get("data"), dict) else d
-        info = data.get("shareinfo") if isinstance(data.get("shareinfo"), dict) else {}
-        v = info.get("have_vio_file")
-        return -1 if v is None or v == "" else int(v)
 
     # ---- 账号与空间 ----------------------------------------------------------
     def user_info(self) -> dict:
