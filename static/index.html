@@ -122,9 +122,11 @@
   <label>每页 <select id="in-table-size">
     <option>50</option><option>100</option><option>200</option><option>500</option>
   </select></label>
+  <button id="pg-first" class="btn" title="第一页">« 首页</button>
   <button id="pg-prev" class="btn">‹ 上一页</button>
-  <span id="pg-label"></span>
+  <label title="输入页码后按回车跳转">第 <input id="pg-input" type="number" min="1" step="1" aria-label="页码"> / <span id="pg-total">–</span> 页</label>
   <button id="pg-next" class="btn">下一页 ›</button>
+  <button id="pg-last" class="btn" title="最后一页">尾页 »</button>
 </nav>
 
 <dialog id="submit-dialog">

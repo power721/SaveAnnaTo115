@@ -15,6 +15,7 @@
     total: 0,
     page: 1,
     pages: 1,
+    listSeq: 0,
     selection: new Set(),
     busy: false,
     steps: 0,
@@ -209,15 +210,22 @@
 
   // ---------- 列表 ----------
   async function loadList() {
+    const seq = ++state.listSeq;  // 翻页 / 跳转可能连点，只采用最后一次请求的结果
     const p = filterQS(); p.set('page', state.page); p.set('page_size', S.tableSize);
     try {
       const d = await getJSON('/api/torrents?' + p);
+      if (seq !== state.listSeq) return;
       state.items = d.items; state.total = d.total; state.page = d.page; state.pages = d.pages;
       renderRows();
-      $('#list-info').textContent = `共 ${d.total} 条 · 第 ${d.page} / ${d.pages} 页`;
-      $('#pg-label').textContent = `${d.page} / ${d.pages}`;
-      $('#pg-prev').disabled = d.page <= 1; $('#pg-next').disabled = d.page >= d.pages;
+      $('#list-info').textContent = `共 ${d.total} 条`;
+      $('#pg-input').value = d.page; $('#pg-input').max = d.pages; $('#pg-total').textContent = d.pages;
+      $('#pg-first').disabled = $('#pg-prev').disabled = d.page <= 1;
+      $('#pg-next').disabled = $('#pg-last').disabled = d.page >= d.pages;
     } catch (e) { toast(e.message, 'error'); }
+  }
+  function goPage(p) {  // 跳到第 p 页：超出范围取边界值；已是当前页则只把输入框改回去
+    p = clampNum(p, 1, state.pages, state.page);
+    if (p !== state.page) { state.page = p; loadList(); } else $('#pg-input').value = p;
   }
   function domainChips(item) {
     const map = Object.fromEntries(state.meta.domains.map((d) => [d.id, d]));
@@ -378,12 +386,13 @@
   function saveDirId() { return state.meta.save_dir.configured ? state.meta.save_dir.wp_path_id : S.wpPathId; }
   function saveDirName() {
     const sd = state.meta.save_dir;
-    if (sd.configured) return `${sd.name ? sd.name + '（' + sd.wp_path_id + '）' : sd.wp_path_id} · 来自配置`;
-    return S.wpPathName ? `${S.wpPathName}（${S.wpPathId}）` : '未选择';
+    if (sd.configured) return `${sd.name || sd.wp_path_id} · 来自配置`;
+    return S.wpPathName || S.wpPathId || '未选择';
   }
   function renderSaveDir() {
     const sd = state.meta.save_dir;
     $('#save-dir').textContent = saveDirName();
+    $('#save-dir').title = saveDirId() ? `115 目录 ID：${saveDirId()}` : '';  // ID 只放在悬停提示里，不占工具栏
     $('#btn-pick-dir').hidden = sd.configured;
     if (sd.configured && !sd.name) {
       getJSON(`/api/folders?cid=${sd.wp_path_id}&limit=1`).then((d) => {
@@ -430,7 +439,7 @@
     S.wpPathId = d.cid; S.wpPathName = last ? last.name : d.cid;
     S.save(); renderSaveDir();
     $('#dir-dialog').close();
-    toast(`保存目录已设为：${S.wpPathName}（${S.wpPathId}）`, 'ok');
+    toast(`保存目录已设为：${S.wpPathName}`, 'ok');
   }
 
   // ---------- 提交 ----------
@@ -840,8 +849,11 @@
       navigator.clipboard.writeText(magnets.join('\n')).then(() => toast(`已复制 ${magnets.length} 条磁力链接`, 'ok')).catch(() => toast('复制失败', 'error'));
     };
     // 分页
+    $('#pg-first').onclick = () => goPage(1);
     $('#pg-prev').onclick = () => { if (state.page > 1) { state.page--; loadList(); } };
     $('#pg-next').onclick = () => { if (state.page < state.pages) { state.page++; loadList(); } };
+    $('#pg-last').onclick = () => goPage(state.pages);
+    $('#pg-input').onchange = () => goPage($('#pg-input').value);  // 回车或失焦时生效
     // 提交对话框
     $('#btn-submit').onclick = openSubmit;
     $('#submit-ok').onclick = runSubmit;

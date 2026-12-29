@@ -16,7 +16,8 @@
   color: var(--text);
 }
 * { box-sizing: border-box; }
-body { margin: 0; background: var(--bg); }
+/* 整页是一列：body 高度固定为一屏，表格区占满顶部各区域之外的剩余高度（见 .table-wrap） */
+body { margin: 0; background: var(--bg); height: 100vh; display: flex; flex-direction: column; }
 button, input, select { font: inherit; }
 .spacer { flex: 1; }
 .h { color: var(--muted); font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
@@ -53,6 +54,8 @@ input[type=search] { padding: 5px 10px; border: 1px solid var(--line); border-ra
 select { padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); max-width: 260px; }
 #f-status { width: 190px; }
 .dir { font-family: ui-monospace, Menlo, monospace; font-size: 12px; color: var(--text); background: #f0f2f5; padding: 4px 8px; border-radius: 6px; }
+.hint-close { border: none; background: none; color: inherit; cursor: pointer; padding: 0 4px; margin-left: 2px; font-size: 14px; line-height: 16px; vertical-align: middle; opacity: .6; }
+.hint-close:hover { opacity: 1; }
 
 /* 按钮 */
 .btn { padding: 5px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); cursor: pointer; color: var(--text); white-space: nowrap; }
@@ -94,7 +97,8 @@ td.act .btn + .btn { margin-left: 4px; }
 .selection { display: flex; align-items: center; gap: 10px; padding: 8px 20px; background: var(--panel); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); flex-wrap: wrap; }
 
 /* 表格 */
-.table-wrap { overflow: auto; max-height: calc(100vh - 330px); }
+/* 不写死顶部高度：工具栏 / 统计条因警告文字换行变高时，表格区自动缩小，分页始终留在视口内；表格短时仍按内容高度显示 */
+.table-wrap { flex: 0 1 auto; min-height: 120px; overflow: auto; }
 table { width: 100%; border-collapse: separate; border-spacing: 0; background: var(--panel); }
 th, td { padding: 5px 8px; border-bottom: 1px solid var(--line); vertical-align: middle; white-space: nowrap; }
 th { position: sticky; top: 0; background: #fafbfc; text-align: left; font-weight: 600; color: var(--muted); font-size: 12px; z-index: 1; }
@@ -154,7 +158,8 @@ dialog.wide { width: min(880px, 94vw); }
 .share-torrents .info { white-space: nowrap; }
 
 /* 分页 */
-.pager { display: flex; align-items: center; gap: 10px; padding: 10px 20px; }
+.pager { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 10px 20px; }
+#pg-input { width: 64px; text-align: center; margin: 0 4px; }
 
 /* 对话框 */
 dialog { border: none; border-radius: 12px; padding: 18px 20px; width: min(680px, 92vw); box-shadow: 0 20px 60px rgba(0,0,0,.25); }
