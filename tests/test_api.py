@@ -177,7 +177,7 @@ def test_share_preview_stream_and_shares(client):
     # 刚建的分享还在处理中（状态 0）→ 还不可认领
     assert client.get("/api/stats").json()["claimable"] == 0
     m = client.get("/api/meta").json()
-    assert m["limits"]["share_batch"] == 100 and m["share_labels"]["shared"] == "已分享"
+    assert m["limits"]["share_batch"] == 10 and m["share_labels"]["shared"] == "已分享"
 
     # 刷新状态：只更新本工具创建的分享，并读取「含隐藏文件」标记
     fake.remote = [{"share_code": "code1", "share_state": 1, "share_state_text": "正常", "receive_code": "1a2b",
@@ -249,7 +249,8 @@ def test_share_validation(client):
     assert client.post("/api/share", json={"receive_code": "12345"}).status_code == 400
     assert client.get("/api/shares/x-y/torrents").status_code == 400
     assert not fake.calls
-    # 每批数量限制在 1–100
+    # 不传每批数量 → 默认 10；限制在 1–100
     fake.pages = {(12, 1): {"tasks": [], "count": 0, "page_count": 0}, (11, 1): {"tasks": [], "count": 0, "page_count": 0}}
+    assert client.post("/api/share/preview", json={}).json()["per_share"] == 10
     assert client.post("/api/share/preview", json={"per_share": 500}).json()["per_share"] == 100
     assert client.post("/api/share/preview", json={"per_share": -5}).json()["per_share"] == 1

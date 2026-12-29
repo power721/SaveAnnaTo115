@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
+from . import config
+
 
 class SubmitRequest(BaseModel):
     btih: list[str] = Field(min_length=1)
@@ -19,12 +21,12 @@ class ExportSelectedRequest(BaseModel):
 
 
 class SharePreviewRequest(BaseModel):
-    per_share: int = 100
+    per_share: int = config.SHARE_BATCH
 
 
 class ShareRequest(BaseModel):
     receive_code: str = ""
-    per_share: int = 100
+    per_share: int = config.SHARE_BATCH
 
 
 class ShareSinglePreviewRequest(BaseModel):

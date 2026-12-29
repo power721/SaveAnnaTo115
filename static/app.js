@@ -31,7 +31,7 @@
     wpPathId: LS.get('wp_path_id', ''),
     wpPathName: LS.get('wp_path_name', ''),
     shareCode: LS.get('share_code', null),  // null = 还没存过（用环境变量默认值）；'' = 用户故意留空
-    shareBatch: clamp(num(LS.get('share_batch', 100)), 1, 100),
+    shareBatch: clamp(num(LS.get('share_batch', 10)), 1, 100),
     save() {
       LS.set('page_size', this.pageSize); LS.set('max_pages', this.maxPages); LS.set('auto', this.auto ? '1' : '0');
       LS.set('full_sync', this.fullSync ? '1' : '0');
