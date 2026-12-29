@@ -51,6 +51,15 @@ class LoginExpired(ApiError115):
     """cookie 失效，需要重新登录并更新 cookie 文件。"""
 
 
+class ShareRestricted(ApiError115):
+    """115 限制了这个账号的分享。实测响应：
+
+    ``{"state":false,"error":"你已被限制分享，如有疑问请联系客服","errno":4200040,"errtype":""}``
+
+    是账号级的：之后每次 share/send 都会被拒，和具体文件无关，调用方第一次遇到就该中止。
+    """
+
+
 def parse_cookie(text: str) -> dict[str, str]:
     """解析 ``k=v; k=v`` 形式的 cookie 文本（也兼容换行分隔和 ``Cookie:`` 前缀）。"""
     text = text.strip()
@@ -112,6 +121,8 @@ def _check(resp: httpx.Response, action: str) -> dict:
     if body.get("errno") == 40101032 or "登录" in message:
         raise LoginExpired(err.action, f"Cookie 已失效，请重新登录 115 后更新 cookie 文件（{message}）",
                            err.errtype, err.errcode, err.errno) from err
+    if body.get("errno") == 4200040 or "已被限制分享" in message:  # 错误码为准，文案兜底
+        raise ShareRestricted(err.action, message, err.errtype, err.errcode, err.errno) from err
     raise err
 
 

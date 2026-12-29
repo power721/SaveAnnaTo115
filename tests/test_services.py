@@ -431,6 +431,36 @@ def test_share_stream_aborts_when_failures_exceed_budget(conn, no_sleep, monkeyp
     assert len([c for c in client.calls if c[0] == "share_send"]) == 3 + 9 + 1
 
 
+def test_share_stream_aborts_at_once_when_share_restricted(conn, no_sleep):
+    """账号被限制分享：之后的每次都会被拒，拆分重试只是多打几次；第一次就中止，后面的批次不再试。"""
+    restricted = "你已被限制分享，如有疑问请联系客服"
+    _, client = simple_share_setup(conn, 10)
+    client.fail["share_send"] = client115.ShareRestricted("share/send", restricted)
+    events = list(services.share_stream(conn, client, per_share=5))
+    step, err = events[-2], events[-1]
+    assert (step["type"], step["no"], step["count"], step["ok"]) == ("step", 1, 5, False)
+    assert step["message"] == f"115 已限制此账号的分享（{restricted}）"
+    assert err["type"] == "error"
+    assert err["message"] == "115 已限制此账号的分享，已中止，其余 1 个分享未处理；请稍后再试，仍不行就联系 115 客服"
+    assert err["summary"] == {"created": 0, "shared": 0, "failed": 0}
+    assert conn.execute("SELECT COUNT(*) FROM shares").fetchone()[0] == 0
+    n = len(client.calls)
+    # 整批因超限被拆开，拆出来的那半被限制：另一半不再试
+    del client.fail["share_send"]
+
+    def send(file_ids):
+        client.calls.append(("share_send", list(file_ids)))
+        if len(file_ids) > 2:
+            raise client115.ApiError115("share/send", "分享的文件数量超过上限")
+        raise client115.ShareRestricted("share/send", restricted)
+    client.share_send = send
+    events = list(services.share_stream(conn, client, per_share=5))
+    assert [c for c in client.calls[n:] if c[0] == "share_send"] == [
+        ("share_send", [f"a{i}" for i in range(5)]), ("share_send", ["a0", "a1"])]
+    assert events[-1]["type"] == "error" and "其余 1 个分享未处理" in events[-1]["message"]
+    assert events[-2]["count"] == 5 and events[-2]["ok"] is False
+
+
 def test_share_stream_config_failure_keeps_created_share(conn, no_sleep):
     """分享建成了但设置长期 / 提取码失败：照样入库并中止，提示去 115 网页调整。"""
     _, client = simple_share_setup(conn, 2)
@@ -615,6 +645,43 @@ def test_share_single_continues_after_rejection_and_stops_at_budget(conn, no_sle
     assert [e["ok"] for e in events if e["type"] == "step"] == [False, False]
     assert events[-1]["type"] == "error" and "已失败 2 次，已中止" in events[-1]["message"]
     assert events[-1]["summary"]["failed"] == 2
+
+
+def test_share_single_stops_at_first_share_restricted(conn, no_sleep):
+    """账号被限制分享是账号级的：第一个被拒就中止并说明剩下多少个没处理，不等失败次数达到上限。"""
+    restricted = "你已被限制分享，如有疑问请联系客服"
+    ids, client = share_setup(conn)
+    db.upsert_tasks(conn, [make_task(h, fid=f"f{i}", add_time=1700000000 + i) for i, h in enumerate(ids["ok"])], 1)
+    client.fail["share_send"] = client115.ShareRestricted("share/send", restricted)
+    events = list(services.share_single_stream(conn, client, ids["ok"]))
+    steps = [e for e in events if e["type"] == "step"]
+    assert [(s["ok"], s["btih"]) for s in steps] == [(False, ids["ok"][0])]
+    assert steps[0]["message"] == f"115 已限制此账号的分享（{restricted}）"
+    err = events[-1]
+    assert err["type"] == "error"
+    assert err["message"] == "115 已限制此账号的分享，已中止，其余 2 个种子未处理；请稍后再试，仍不行就联系 115 客服"
+    assert err["summary"] == {"created": 0, "shared": 0, "failed": 1}
+    assert err["errors"] == [f"n_{ids['ok'][0][:6]}：115 已限制此账号的分享（{restricted}）"]
+    assert len([c for c in client.calls if c[0] == "share_send"]) == 1  # 只试了第 1 个
+    assert not [c for c in client.calls if c[0] == "share_cancel"]
+    assert conn.execute("SELECT COUNT(*) FROM shares").fetchone()[0] == 2  # 只有原来的 old1、old2
+    # 选中的最后一个才被拒：没有剩余的就不说「其余 N 个」
+    events = list(services.share_single_stream(conn, client, [ids["ok"][2]]))
+    assert events[-1]["message"] == "115 已限制此账号的分享，已中止；请稍后再试，仍不行就联系 115 客服"
+
+
+def test_rebuild_keeps_origin_when_share_restricted(conn, no_sleep):
+    """逐个重建时账号被限制分享：第一个就中止，原分享保留（不取消），种子还记在它下面。"""
+    ids, client = share_setup(conn)
+    db.upsert_tasks(conn, [make_task(ids["ok"][0], fid="a0", add_time=1700000000), make_task(ids["sh"], fid="d0", add_time=1700000005)], 1)
+    db.set_share_vio(conn, "old1", 1)
+    db.upsert_share_items(conn, [{"btih": ids["ok"][0], "share_code": "old1", "cid": "a0", "name": "a"}], 1)
+    client.fail["share_send"] = client115.ShareRestricted("share/send", "你已被限制分享，如有疑问请联系客服")
+    events = list(services.rebuild_stream(conn, client))
+    assert events[-1]["type"] == "error" and "其余 1 个种子未处理" in events[-1]["message"]
+    assert ("share_cancel", "old1") not in client.calls
+    items = dict(conn.execute("SELECT btih, share_code FROM share_items").fetchall())
+    assert items[ids["ok"][0]] == "old1" and items[ids["sh"]] == "old1"
 
 
 def test_share_single_config_failure_aborts_and_login_expired_raises(conn, no_sleep):

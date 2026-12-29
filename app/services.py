@@ -360,6 +360,16 @@ class ShareConfigError(Exception):
         self.message = message
 
 
+RESTRICTED_TEXT = "115 已限制此账号的分享"
+
+
+def _restricted_abort(unit: str, left: int) -> str:
+    """账号被限制分享（client115.ShareRestricted）时的中止提示：账号级的，之后每次都会被拒，
+    剩下的不再尝试。left = 没处理的个数。"""
+    rest = f"，其余 {left} {unit}未处理" if left > 0 else ""
+    return f"{RESTRICTED_TEXT}，已中止{rest}；请稍后再试，仍不行就联系 115 客服"
+
+
 def share_link(url: str, receive_code: str) -> str:
     """带提取码的完整链接（115 会自动填充提取码）。"""
     return f"{url}?password={receive_code}" if receive_code else url
@@ -523,12 +533,15 @@ def _share_batch(conn: sqlite3.Connection, client: client115.Client115, items: l
     """为一个批次的种子创建分享，结果写进 results（shares / failed / errors / failures）。
 
     整批被 115 拒绝时对半拆分后重试：文件数超过上限的批次会被拆小，个别有问题的种子会被隔离成
-    单个失败而不影响其余。登录失效，或失败次数超过 SHARE_MAX_ERRORS（次数上限、系统错误 ...）时中止。
+    单个失败而不影响其余。登录失效、账号被限制分享，或失败次数超过 SHARE_MAX_ERRORS（次数上限、
+    系统错误 ...）时中止。
     """
     try:
         results["shares"].append(_one_share(conn, client, items, receive_code))
     except (client115.ApiError115, client115.CookieError) as e:
         if isinstance(e, (client115.LoginExpired, client115.CookieError)):
+            raise
+        if isinstance(e, client115.ShareRestricted):  # 账号级的：拆分重试只是多打几次被拒的请求，由调用方中止
             raise
         msg = str(getattr(e, "message", None) or e)
         results["failures"] += 1
@@ -584,6 +597,11 @@ def _share(conn: sqlite3.Connection, client: client115.Client115, receive_code: 
             yield {"type": "step", "no": no, "count": e.record["count"], "ok": False,
                    "message": e.message, **_public_share(e.record)}
             yield {**done(), "type": "error", "message": e.message}
+            return
+        except client115.ShareRestricted as e:  # 不拆分重试，之后的批次也不再试
+            yield {"type": "step", "no": no, "count": len(batch), "ok": False,
+                   "message": f"{RESTRICTED_TEXT}（{e.message}）"}
+            yield {**done(), "type": "error", "message": _restricted_abort("个分享", len(batches) - no)}
             return
         except (client115.ApiError115, client115.CookieError) as e:
             yield {"type": "step", "no": no, "count": len(batch), "ok": False, "message": str(e)}
@@ -717,8 +735,8 @@ def _cancel_origins(conn: sqlite3.Connection, client: client115.Client115, codes
 
 def _share_single(conn: sqlite3.Connection, client: client115.Client115, btih_list: Iterable[str],
                   receive_code: str) -> Iterator[dict]:
-    """为每个种子各建一个分享，产出事件流。单个被 115 拒绝只跳过它自己；登录失效、失败次数超过
-    SHARE_MAX_ERRORS、或分享建成但设置失败时中止（已建成的保留）。
+    """为每个种子各建一个分享，产出事件流。单个被 115 拒绝只跳过它自己；登录失效、账号被限制分享、
+    失败次数超过 SHARE_MAX_ERRORS、或分享建成但设置失败时中止（已建成的保留）。
 
     正常跑完后，这些种子原来所在的「含隐藏文件」分享如果被拆空了，就在 115 上取消（done 事件带
     cancelled / kept）；中止时不取消。
@@ -761,11 +779,16 @@ def _share_single(conn: sqlite3.Connection, client: client115.Client115, btih_li
         except (client115.ApiError115, client115.CookieError) as e:
             if isinstance(e, (client115.LoginExpired, client115.CookieError)):
                 raise
-            msg = f"115 拒绝了这个种子的分享：{getattr(e, 'message', None) or e}"
+            restricted = isinstance(e, client115.ShareRestricted)
+            msg = (f"{RESTRICTED_TEXT}（{e.message}）" if restricted
+                   else f"115 拒绝了这个种子的分享：{getattr(e, 'message', None) or e}")
             results["failures"] += 1
             results["failed"].append(t.btih)
             results["errors"].append(f"{t.name[:60]}：{msg}")
             yield {"type": "step", "no": no, "btih": t.btih, "name": t.name, "count": 1, "ok": False, "message": msg}
+            if restricted:  # 账号级的：后面的也一定被拒，不再试（原分享也不取消）
+                yield {**done(), "type": "error", "message": _restricted_abort("个种子", len(targets) - no)}
+                return
             if results["failures"] > config.SHARE_MAX_ERRORS:
                 yield {**done(), "type": "error",
                        "message": f"创建分享已失败 {results['failures']} 次，已中止（最后一次：{msg}）"}

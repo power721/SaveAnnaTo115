@@ -223,6 +223,25 @@ def test_login_expired(tmp_path):
         c.list_tasks(1, 10)
 
 
+def test_share_restricted(tmp_path):
+    """账号被限制分享（实测 errno 4200040 + 这句文案）是账号级的：单独一种异常（仍是 ApiError115），
+    调用方第一次遇到就中止。错误码和文案任一命中即可。"""
+    body = {"state": False, "error": "你已被限制分享，如有疑问请联系客服", "errno": 4200040, "errtype": ""}
+    c = make_client(tmp_path, lambda r: httpx.Response(200, json=body))
+    with pytest.raises(client115.ShareRestricted) as ei:
+        c.share_send(["11"])
+    assert isinstance(ei.value, client115.ApiError115) and not isinstance(ei.value, client115.LoginExpired)
+    assert (ei.value.message, ei.value.errno, ei.value.errtype) == (body["error"], 4200040, "")
+    for only in ({"error": "稍后再试"}, {"errno": 9}):  # 只有错误码 / 只有文案
+        c = make_client(tmp_path, lambda r, b={**body, **only}: httpx.Response(200, json=b))
+        with pytest.raises(client115.ShareRestricted):
+            c.share_send(["11"])
+    c = make_client(tmp_path, lambda r: httpx.Response(200, json={"state": False, "errno": 9, "error": "文件违规"}))
+    with pytest.raises(client115.ApiError115) as ei:
+        c.share_send(["11"])
+    assert not isinstance(ei.value, client115.ShareRestricted)  # 都不命中 = 普通错误
+
+
 def test_non_json_response(tmp_path):
     c = make_client(tmp_path, lambda r: httpx.Response(502, text="bad gateway"))
     with pytest.raises(client115.ApiError115):
