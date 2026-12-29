@@ -243,6 +243,37 @@ def test_share_single_endpoints(client):
     assert len(fake.sent) == 1
 
 
+def test_share_rebuild_endpoints(client):
+    """一键重建含隐藏文件的分享：预演只看库；运行时为其中每个种子各建一个单独分享。只有 1 个种子的分享不算。"""
+    ids, fake = client.ids, client.fake
+    with db.connect() as conn:
+        db.upsert_shares(conn, [{"share_code": "vio1", "share_url": "https://115cdn.com/s/vio1", "share_state": 1, "created_at": 1},
+                                {"share_code": "solo1", "share_url": "https://115cdn.com/s/solo1", "share_state": 1, "created_at": 2}])
+        db.upsert_share_items(conn, [{"btih": ids[1], "share_code": "vio1", "cid": "f1", "name": "b"},
+                                     {"btih": ids[2], "share_code": "vio1", "cid": "f2", "name": "c"},
+                                     {"btih": ids[3], "share_code": "solo1", "cid": "f3", "name": "d"}], 1)
+        db.set_share_vio(conn, "vio1", 1)
+        db.set_share_vio(conn, "solo1", 1)  # 只有 1 个种子：被隐藏的就是它自己，重建没用
+    fake.pages = {(12, 1): {"tasks": [], "count": 0, "page_count": 0},
+                  (11, 1): {"tasks": [make_task(ids[1], fid="f1"), make_task(ids[2], fid="f2")], "count": 2, "page_count": 1}}
+    r = client.post("/api/shares/rebuild/preview", json={})
+    assert r.status_code == 200 and not fake.calls
+    assert r.json() == {"selected": 2, "total": 2, "ready": 0, "pending": 2, "excluded": {}, "shares": [{"share_code": "vio1", "count": 2}]}
+    assert client.post("/api/shares/rebuild/preview", json={"share_code": "solo1"}).json()["total"] == 0
+    assert client.post("/api/shares/rebuild/preview", json={"share_code": "nope"}).json()["total"] == 0
+    assert client.post("/api/shares/rebuild/preview", json={"share_code": "x-y"}).status_code == 400
+    r = client.post("/api/shares/rebuild", json={"share_code": "vio1", "receive_code": "1a2b"})
+    assert r.status_code == 200
+    events = [json.loads(line) for line in r.text.splitlines() if line.strip()]
+    assert events[-1]["type"] == "done" and events[-1]["summary"] == {"created": 2, "shared": 2, "failed": 0}
+    assert [s["btih"] for s in events[-1]["shares"]] == [ids[1], ids[2]] and fake.sent == [["f1"], ["f2"]]
+    assert events[-1]["cancelled"] == ["vio1"] and ("share_cancel", "vio1") in fake.calls  # 都重建成功 → 取消原分享
+    assert client.get("/api/torrents", params={"q": ids[1]}).json()["items"][0]["share"]["share_code"] == "code1"
+    assert client.get("/api/torrents", params={"q": ids[3]}).json()["items"][0]["share"]["share_code"] == "solo1"
+    assert client.post("/api/shares/rebuild", json={"share_code": "vio1", "receive_code": "!!"}).status_code == 400
+    assert client.post("/api/shares/rebuild", json={"share_code": "x y"}).status_code == 400
+
+
 def test_share_validation(client):
     fake = client.fake
     assert client.post("/api/share", json={"receive_code": "!!"}).status_code == 400

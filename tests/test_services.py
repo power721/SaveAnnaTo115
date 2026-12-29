@@ -468,6 +468,7 @@ def test_share_single_stream_creates_one_share_per_torrent(conn, no_sleep):
     assert steps[0]["name"] == f"n_{ids['ok'][0][:6]}" and steps[0]["link"] == "https://115cdn.com/s/code1?password=1a2b"
     done = events[-1]
     assert done["summary"] == {"created": 3, "shared": 3, "failed": 0} and done["errors"] == []
+    assert done["cancelled"] == ["old1"]  # sh 是 old1 里唯一的种子：拆走后 old1 被拆空 → 在 115 上取消
     assert [(s["share_code"], s["btih"]) for s in done["shares"]] == [("code1", ids["ok"][0]), ("code2", ids["ok"][1]), ("code3", ids["sh"])]
     assert client.sent == [["f0"], ["f1"], ["d0"]]
     assert not [c for c in client.calls if c[0] == "list_tasks"]
@@ -480,6 +481,71 @@ def test_share_single_stream_creates_one_share_per_torrent(conn, no_sleep):
     plan = services.classify_singles(conn, ids["ok"] + [ids["sh"]])
     assert plan["targets"] == [] and plan["pending"] == [ids["ok"][2]]
     assert sorted(plan["excluded"]["shared"]) == sorted([ids["ok"][0], ids["ok"][1], ids["sh"]])
+
+
+def test_rebuild_vio_share_creates_one_share_per_torrent(conn, no_sleep):
+    """一键重建含隐藏文件的分享：里面每个种子各建一个单独分享并改记过去；没被标记的分享不动。"""
+    ids, client = share_setup(conn)
+    db.upsert_tasks(conn, [make_task(ids["ok"][0], fid="a0", add_time=1700000000), make_task(ids["sh"], fid="d0", add_time=1700000005)], 1)
+    db.set_share_vio(conn, "old1", 1)  # 批量分享 old1 含隐藏文件：把 sh 和 ok[0] 拆出来
+    db.upsert_share_items(conn, [{"btih": ids["ok"][0], "share_code": "old1", "cid": "a0", "name": "a"}], 1)
+    db.upsert_shares(conn, [{"share_code": "solo1", "share_url": "https://115cdn.com/s/solo1", "share_state": 1, "created_at": 3}])
+    db.upsert_share_items(conn, [{"btih": ids["ok"][1], "share_code": "solo1", "cid": "a1", "name": "b"}], 1)
+    db.set_share_vio(conn, "solo1", 1)  # 只有 1 个种子还被标记：被隐藏的就是它自己，重建没用
+    pv = services.preview_rebuild(conn)
+    assert pv["shares"] == [{"share_code": "old1", "count": 2}] and (pv["selected"], pv["total"], pv["ready"]) == (2, 2, 2)
+    assert services.preview_rebuild(conn, "old1")["total"] == 2
+    assert services.preview_rebuild(conn, "old2")["shares"] == []  # old2 没被标记（已失效的由「创建分享」重新分批）
+    assert services.preview_rebuild(conn, "solo1")["shares"] == []  # 单个种子的不重建
+    events = list(services.rebuild_stream(conn, client, receive_code="1a2b"))
+    steps = [e for e in events if e["type"] == "step"]
+    assert [s["btih"] for s in steps] == [ids["ok"][0], ids["sh"]] and all(s["ok"] for s in steps)  # 按添加时间先后
+    assert events[-1]["type"] == "done" and events[-1]["summary"] == {"created": 2, "shared": 2, "failed": 0}
+    assert events[-1]["cancelled"] == ["old1"] and events[-1]["kept"] == []  # 种子都改记走了 → 在 115 上取消原分享
+    assert ("share_cancel", "old1") in client.calls
+    items = dict(conn.execute("SELECT btih, share_code FROM share_items").fetchall())
+    assert items[ids["ok"][0]] == "code1" and items[ids["sh"]] == "code2" and items[ids["inv"]] == "old2"
+    assert items[ids["ok"][1]] == "solo1"  # 单个种子的分享原样不动
+    assert conn.execute("SELECT share_state, share_state_text, have_vio FROM shares WHERE share_code = 'old1'").fetchone()[:] \
+        == (4, "已取消", 1)
+    # old1 里的种子都改记走了：再重建没有可做的，也不碰 115
+    n = len(client.calls)
+    assert services.preview_rebuild(conn)["total"] == 0 and services.preview_rebuild(conn)["shares"] == []
+    assert [e["type"] for e in services.rebuild_stream(conn, client)] == ["progress", "start", "done"]
+    assert not [c for c in client.calls[n:] if c[0] in ("share_send", "share_cancel")]
+
+
+def test_rebuild_keeps_origin_when_not_everything_moved(conn, no_sleep):
+    """有种子重建失败时保留原分享并说明；剩下的种子用「创建分享」补上后原分享被拆空 → 那时才取消。
+    取消失败只在事件里说明；登录失效直接抛出。"""
+    ids, client = share_setup(conn)
+    db.upsert_tasks(conn, [make_task(ids["ok"][0], fid="a0", add_time=1700000000), make_task(ids["sh"], fid="d0", add_time=1700000005)], 1)
+    db.set_share_vio(conn, "old1", 1)
+    db.upsert_share_items(conn, [{"btih": ids["ok"][0], "share_code": "old1", "cid": "a0", "name": "a"}], 1)
+    real_send = client.share_send
+
+    def flaky_send(fids):  # ok[0] 的分享被 115 拒绝
+        if fids == ["a0"]:
+            client.calls.append(("share_send", list(fids)))
+            raise client115.ApiError115("share/send", "系统错误")
+        return real_send(fids)
+    client.share_send = flaky_send
+    events = list(services.rebuild_stream(conn, client))
+    assert events[-1]["summary"]["failed"] == 1 and events[-1]["cancelled"] == []
+    assert events[-1]["kept"] == ["old1：还有 1 个种子没重建成功"] and ("share_cancel", "old1") not in client.calls
+    # old1 只剩 1 个种子，不再走「逐个重建」；用行上的「创建分享」把它拆出来
+    assert services.preview_rebuild(conn)["total"] == 0
+    client.share_send = real_send
+    client.fail["share_cancel"] = client115.ApiError115("share/updateshare", "系统错误")
+    events = list(services.share_single_stream(conn, client, [ids["ok"][0]]))
+    assert events[-1]["summary"] == {"created": 1, "shared": 1, "failed": 0}
+    assert events[-1]["cancelled"] == [] and len(events[-1]["kept"]) == 1 and "取消失败" in events[-1]["kept"][0]
+    assert conn.execute("SELECT share_state FROM shares WHERE share_code = 'old1'").fetchone()[0] == 1  # 库里不变
+    # 中止（登录失效）时不取消
+    client.fail["share_cancel"] = client115.LoginExpired("share/updateshare", "Cookie 已失效")
+    db.upsert_share_items(conn, [{"btih": ids["ok"][0], "share_code": "old1", "cid": "a0", "name": "a"}], 1)
+    with pytest.raises(client115.LoginExpired):
+        list(services.share_single_stream(conn, client, [ids["ok"][0]]))
 
 
 def test_share_single_preview_only_reads_db_and_stream_resolves_pending(conn, no_sleep):

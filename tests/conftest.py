@@ -127,6 +127,11 @@ class Fake115:
         return {"count": len(self.remote), "offset": offset, "limit": limit,
                 "items": [client115.share_fields(it) for it in self.remote[offset:offset + limit]]}
 
+    def share_cancel(self, share_code):
+        self.calls.append(("share_cancel", share_code))
+        self._maybe("share_cancel")
+        return {"state": True}
+
 
 @pytest.fixture
 def conn(tmp_path) -> sqlite3.Connection:

@@ -679,10 +679,50 @@ def preview_single(conn: sqlite3.Connection, btih_list: Iterable[str]) -> dict:
             "excluded": {k: len(v) for k, v in plan["excluded"].items() if v}}
 
 
+CANCELLED_STATE = (4, "已取消")  # 115 取消分享后的状态
+
+
+def _vio_origins(conn: sqlite3.Connection, hashes: Iterable[str]) -> set[str]:
+    """这些种子当前所在的「含隐藏文件」分享：拆空后要在 115 上取消。"""
+    codes: set[str] = set()
+    for part in chunks(list(hashes), 500):
+        codes.update(r[0] for r in conn.execute(
+            "SELECT si.share_code FROM share_items si JOIN shares s ON s.share_code = si.share_code "
+            "WHERE s.have_vio = 1 AND si.btih IN (%s)" % ",".join("?" * len(part)), part))
+    return codes
+
+
+def _cancel_origins(conn: sqlite3.Connection, client: client115.Client115, codes: Iterable[str]) -> dict:
+    """拆完后取消原来的「含隐藏文件」分享（链接失效，文件不动）。只有种子都改记走了的才取消。
+
+    返回 {"cancelled": [分享码], "kept": ["分享码：保留原因"]}。登录失效直接抛出。
+    """
+    out: dict[str, list[str]] = {"cancelled": [], "kept": []}
+    for code in sorted(set(codes)):
+        left = conn.execute("SELECT COUNT(*) FROM share_items WHERE share_code = ?", (code,)).fetchone()[0]
+        if left:
+            out["kept"].append(f"{code}：还有 {left} 个种子没重建成功")
+            continue
+        try:
+            client.share_cancel(code)
+        except (client115.ApiError115, client115.CookieError) as e:
+            if isinstance(e, (client115.LoginExpired, client115.CookieError)):
+                raise
+            out["kept"].append(f"{code}：取消失败（{getattr(e, 'message', None) or e}），可到 115 网页操作")
+            continue
+        db.set_share_state(conn, code, *CANCELLED_STATE, int(time.time()))
+        out["cancelled"].append(code)
+    return out
+
+
 def _share_single(conn: sqlite3.Connection, client: client115.Client115, btih_list: Iterable[str],
                   receive_code: str) -> Iterator[dict]:
     """为每个种子各建一个分享，产出事件流。单个被 115 拒绝只跳过它自己；登录失效、失败次数超过
-    SHARE_MAX_ERRORS、或分享建成但设置失败时中止（已建成的保留）。"""
+    SHARE_MAX_ERRORS、或分享建成但设置失败时中止（已建成的保留）。
+
+    正常跑完后，这些种子原来所在的「含隐藏文件」分享如果被拆空了，就在 115 上取消（done 事件带
+    cancelled / kept）；中止时不取消。
+    """
     receive_code = (receive_code or "").strip()
     yield {"type": "progress", "message": "解析选中的种子…"}
     plan = classify_singles(conn, btih_list)
@@ -690,17 +730,21 @@ def _share_single(conn: sqlite3.Connection, client: client115.Client115, btih_li
         yield {"type": "progress",
                "message": f"正在拉取 115 任务列表补下载结果 id（{len(plan['pending'])} 个种子）…"}
     targets, excluded = resolve_singles(conn, client, plan)
+    origins = _vio_origins(conn, [t.btih for t in targets])  # 改记之前先记下它们原来所在的分享
     yield {"type": "start", "total": len(targets), "shares": len(targets), "per_share": 1,
            "excluded": {k: len(v) for k, v in excluded.items() if v}}
 
     results: dict[str, Any] = {"shares": [], "failed": [], "errors": [], "failures": 0}
 
-    def done() -> dict:
+    def done(cancel: bool = False) -> dict:
         created = results["shares"]
-        return {"type": "done",
-                "summary": {"created": len(created), "shared": len(created), "failed": len(results["failed"])},
-                "errors": list(results["errors"]),
-                "shares": [{**_public_share(rec), "count": 1, "btih": t.btih, "name": t.name} for t, rec in created]}
+        ev = {"type": "done",
+              "summary": {"created": len(created), "shared": len(created), "failed": len(results["failed"])},
+              "errors": list(results["errors"]),
+              "shares": [{**_public_share(rec), "count": 1, "btih": t.btih, "name": t.name} for t, rec in created]}
+        if cancel:
+            ev.update(_cancel_origins(conn, client, origins))
+        return ev
 
     for no, t in enumerate(targets, 1):
         if no > 1:
@@ -730,7 +774,7 @@ def _share_single(conn: sqlite3.Connection, client: client115.Client115, btih_li
         results["shares"].append((t, record))
         yield {"type": "step", "no": no, "btih": t.btih, "name": t.name, "count": 1, "ok": True, "message": "",
                **_public_share(record)}
-    yield done()
+    yield done(cancel=True)
 
 
 def share_single_stream(conn: sqlite3.Connection, client: client115.Client115, btih_list: Iterable[str],
@@ -738,10 +782,50 @@ def share_single_stream(conn: sqlite3.Connection, client: client115.Client115, b
     """为选中的每个种子各创建一个单独的分享（列表每行的「创建分享」和「逐个分享选中」共用）。
 
     「含隐藏文件」是分享级的标记，看不出批里是哪个种子；把种子逐个单独分享，各自的标记就能说明问题。
-    种子在库里改记到新的单独分享；它原来所在的分享在 115 上不变（要取消得去 115 网页操作）。
+    种子在库里改记到新的单独分享；全部跑完后，被拆空的「含隐藏文件」原分享会在 115 上取消。
     """
     with exclusive():
         yield from _share_single(conn, client, btih_list, receive_code)
+
+
+def vio_share_items(conn: sqlite3.Connection, share_code: str | None = None) -> list[tuple[str, str]]:
+    """含隐藏文件、且不止一个种子的分享及其种子 (share_code, btih)，按分享创建先后、分享内先后。
+
+    只有 1 个种子的分享拆不拆都一样（被隐藏的就是这个种子自己），不重建。给了 share_code 只取这一个分享。
+    """
+    sql = ("SELECT s.share_code, si.btih FROM share_items si JOIN shares s ON s.share_code = si.share_code "
+           "WHERE s.have_vio = 1")
+    params: list = []
+    if share_code:
+        sql += " AND s.share_code = ?"
+        params.append(share_code)
+    rows = conn.execute(sql + " ORDER BY s.created_at, s.share_code, si.shared_at, si.btih", params).fetchall()
+    counts: dict[str, int] = {}
+    for code, _ in rows:
+        counts[code] = counts.get(code, 0) + 1
+    return [(code, btih) for code, btih in rows if counts[code] > 1]
+
+
+def preview_rebuild(conn: sqlite3.Connection, share_code: str | None = None) -> dict:
+    """预演（只看库，不碰 115）：含隐藏文件的分享里的种子，多少个可以各建一个单独分享。"""
+    items = vio_share_items(conn, share_code)
+    counts: dict[str, int] = {}
+    for code, _ in items:
+        counts[code] = counts.get(code, 0) + 1
+    return {**preview_single(conn, [btih for _, btih in items]),
+            "shares": [{"share_code": code, "count": n} for code, n in counts.items()]}
+
+
+def rebuild_stream(conn: sqlite3.Connection, client: client115.Client115, share_code: str | None = None,
+                   receive_code: str = "") -> Iterator[dict]:
+    """一键重建含隐藏文件的分享：里面不止一个种子时，每个种子各建一个单独分享，事件流同「逐个分享选中」。
+
+    「含隐藏文件」是分享级的标记，看不出批里是哪个种子被隐藏；逐个单独分享后各自的标记就说明了问题。
+    种子在库里改记到新的单独分享；全部跑完后被拆空的原分享在 115 上取消（见 _share_single），
+    有失败或中止则保留。
+    """
+    with exclusive():
+        yield from _share_single(conn, client, [btih for _, btih in vio_share_items(conn, share_code)], receive_code)
 
 
 def refresh_shares(conn: sqlite3.Connection, client: client115.Client115) -> dict:

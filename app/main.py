@@ -18,8 +18,17 @@ from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import client115, config, db, queries, saveanna, services
-from .schemas import (ExportSelectedRequest, PreviewRequest, SharePreviewRequest, ShareRequest, ShareSinglePreviewRequest,
-                      ShareSingleRequest, SubmitRequest)
+from .schemas import (
+    ExportSelectedRequest,
+    PreviewRequest,
+    SharePreviewRequest,
+    ShareRebuildPreviewRequest,
+    ShareRebuildRequest,
+    ShareRequest,
+    ShareSinglePreviewRequest,
+    ShareSingleRequest,
+    SubmitRequest,
+)
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 _client: client115.Client115 | None = None
@@ -297,6 +306,39 @@ def share_single(req: ShareSingleRequest) -> StreamingResponse:
         with closing(db.connect()) as conn:
             try:
                 for event in services.share_single_stream(conn, get_client(), ids, code):
+                    yield json.dumps(event, ensure_ascii=False) + "\n"
+            except Exception as e:  # noqa: BLE001
+                yield json.dumps({"type": "error", "message": str(e)}, ensure_ascii=False) + "\n"
+
+    return StreamingResponse(gen(), media_type="application/x-ndjson",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+def _share_key(code: str) -> str:
+    """校验分享码（留空 = 全部含隐藏文件的分享）。"""
+    code = (code or "").strip()
+    if code and not re.fullmatch(r"[A-Za-z0-9]+", code):
+        raise HTTPException(400, "分享码无效")
+    return code
+
+
+@app.post("/api/shares/rebuild/preview")
+def preview_share_rebuild(req: ShareRebuildPreviewRequest) -> dict:
+    """预演（只读库，不碰 115）：含隐藏文件的分享里的种子，多少个可以各建一个单独分享。"""
+    code = _share_key(req.share_code)
+    with closing(db.connect()) as conn:
+        return services.preview_rebuild(conn, code or None)
+
+
+@app.post("/api/shares/rebuild")
+def rebuild_shares(req: ShareRebuildRequest) -> StreamingResponse:
+    """把含隐藏文件的分享里的种子逐个单独重建分享，NDJSON 事件流（同 /api/shares/single）。"""
+    key, code = _share_key(req.share_code), _share_code(req.receive_code)
+
+    def gen() -> Iterator[str]:
+        with closing(db.connect()) as conn:
+            try:
+                for event in services.rebuild_stream(conn, get_client(), key or None, code):
                     yield json.dumps(event, ensure_ascii=False) + "\n"
             except Exception as e:  # noqa: BLE001
                 yield json.dumps({"type": "error", "message": str(e)}, ensure_ascii=False) + "\n"

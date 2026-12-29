@@ -174,6 +174,17 @@ def test_share_edge_cases(tmp_path):
         make_client(tmp_path, lambda r: httpx.Response(200, json={"state": True, "data": {"foo": 1}})).share_send(["1"])
 
 
+def test_share_cancel_request_shape(tmp_path):
+    """取消分享：updateshare action=cancel（115 网页上「取消」的请求形状）。"""
+    def handler(request):
+        assert request.url.path == "/share/updateshare" and request.method == "POST"
+        assert form_of(request) == {"share_code": ["abc"], "action": ["cancel"], "format": ["json"]}
+        return httpx.Response(200, json={"state": True})
+    assert make_client(tmp_path, handler).share_cancel("abc") == {"state": True}
+    with pytest.raises(client115.ApiError115):
+        make_client(tmp_path, lambda r: httpx.Response(200, json={"state": False, "error": "分享不存在"})).share_cancel("abc")
+
+
 def test_share_fields_fills_link_from_code():
     """updateshare 的响应里没有 share_url：链接 = 前缀 + 分享码，缺了按分享码补；115 给了就用 115 的；
     连分享码都没有（updateshare 的响应就是这样）就不补，免得拼出个空链接盖掉已有的。"""

@@ -253,6 +253,12 @@ class Client115:
         d = self._post_form(SHARE_URL + "/updateshare", {}, data, "share/updateshare")
         return d["data"] if isinstance(d.get("data"), dict) else d
 
+    def share_cancel(self, share_code: str) -> dict:
+        """取消分享（链接失效，文件不动）：updateshare action=cancel。"""
+        data = {"share_code": share_code, "action": "cancel", "format": "json"}
+        d = self._post_form(SHARE_URL + "/updateshare", {}, data, "share/updateshare")
+        return d["data"] if isinstance(d.get("data"), dict) else d
+
     def share_list(self, offset: int = 0, limit: int = 500) -> dict:
         """自己的全部分享（含已取消的）：{"count": 总数, "items": [分享信息...]}。一页最多 500 条。
 

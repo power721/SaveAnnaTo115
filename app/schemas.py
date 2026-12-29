@@ -36,3 +36,12 @@ class ShareSinglePreviewRequest(BaseModel):
 class ShareSingleRequest(BaseModel):
     btih: list[str] = Field(min_length=1)
     receive_code: str = ""
+
+
+class ShareRebuildPreviewRequest(BaseModel):
+    share_code: str = ""  # 留空 = 全部含隐藏文件的分享
+
+
+class ShareRebuildRequest(BaseModel):
+    share_code: str = ""  # 留空 = 全部含隐藏文件的分享
+    receive_code: str = ""

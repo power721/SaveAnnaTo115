@@ -576,21 +576,23 @@
   // ---------- 115 分享 ----------
   // 把 115 离线任务里已 100% 下载完成、尚未分享的种子按批创建分享链接；每个种子的分享状态记在库里
   // 对话框有两种模式：batch = 把离线任务里可分享的种子按批分享；single = 为选中的每个种子各建一个分享
-  const share = { total: 0, done: 0, items: [], mode: 'batch', okHashes: [] };
+  const share = { total: 0, done: 0, items: [], mode: 'batch', okHashes: [], rebuildCode: '' };
   const shareBatchSize = () => clampNum($('#share-batch').value, ...state.meta.limits.share_batch_range, state.meta.limits.share_batch);
   const excludedText = (ex) => {
-    const X = share.mode === 'single' ? (state.meta.single_labels || {}) : (state.meta.excluded_labels || {});
+    const X = share.mode === 'batch' ? (state.meta.excluded_labels || {}) : (state.meta.single_labels || {});
     return Object.entries(ex || {}).filter(([, v]) => v).map(([k, v]) => `${X[k] || k} ${v}`).join('、');
   };
   function copyText(text, msg, kind = 'ok', ms = 3000) {
     navigator.clipboard.writeText(text).then(() => toast(msg, kind, ms)).catch(() => toast('复制失败', 'error'));
   }
-  async function openShareDialog(mode = 'batch') {
+  // rebuild：把「含隐藏文件」的分享里的种子逐个单独重建（rebuildCode 为空 = 全部这样的分享），事件流同 single
+  async function openShareDialog(mode = 'batch', rebuildCode = '') {
     if (state.busy) return;
-    share.mode = mode; share.okHashes = [];
-    $('#share-title').textContent = mode === 'single' ? '逐个分享选中的种子' : '创建 115 分享';
-    $('#share-batch-label').hidden = mode === 'single';  // 单独分享固定每个种子一个分享，没有「每批」
-    $('#share-summary').innerHTML = '<p class="info">正在拉取 115 离线任务列表…</p>';
+    share.mode = mode; share.okHashes = []; share.rebuildCode = rebuildCode;
+    const rebuild = mode === 'rebuild';
+    $('#share-title').textContent = rebuild ? '逐个重建分享（每个种子单独一个）' : mode === 'single' ? '逐个分享选中的种子' : '创建 115 分享';
+    $('#share-batch-label').hidden = mode !== 'batch';  // 单独 / 重建分享固定每个种子一个分享，没有「每批」
+    $('#share-summary').innerHTML = `<p class="info">${rebuild ? '正在统计含隐藏文件的分享里的种子…' : '正在拉取 115 离线任务列表…'}</p>`;
     $('#share-options').hidden = true; $('#share-progress').hidden = true;
     $('#share-log').textContent = ''; $('#share-progress-fill').style.width = '0';
     $('#share-ok').hidden = false; $('#share-ok').disabled = true; $('#share-cancel').textContent = '取消';
@@ -602,9 +604,23 @@
   }
   async function loadSharePreview() {
     const per = shareBatchSize();
-    const single = share.mode === 'single';
+    const single = share.mode === 'single', rebuild = share.mode === 'rebuild';
     try {
-      if (single) {
+      if (rebuild) {
+        // 只看库：含隐藏文件的分享里的种子；已改记到正常分享里的（重建过）、未完成的跳过
+        const pv = await postJSON('/api/shares/rebuild/preview', { share_code: share.rebuildCode || '' });
+        share.preview = pv;
+        const ex = excludedText(pv.excluded) || '无';
+        const list = (pv.shares || []).map((s) => `${esc(s.share_code)}（${s.count} 个种子）`).join('、');
+        $('#share-summary').innerHTML = `
+          <ul class="kv">
+            <li><b>含隐藏文件的分享</b> ${list || '无'}</li>
+            <li><b>单独分享</b> ${pv.total} 个种子（每个种子各建一个分享链接）${pv.pending ? `，其中 ${pv.pending} 个还没有下载结果 id，开始时会先拉一遍 115 任务列表补上` : ''}</li>
+            <li><b>跳过</b> ${esc(ex)}</li>
+          </ul>
+          <p class="info">批量分享被标记「含隐藏文件」时看不出是哪个种子有问题：把每个种子各建一个单独分享，建完后到「分享链接」里点「刷新状态」，各自的标记就说明了问题。
+          只有 1 个种子的分享不重建（被隐藏的就是它自己）。种子会改记到新的单独分享；<b>里面的种子全部重建成功后，原来的批量分享会在 115 上取消</b>（链接失效，文件不动），有失败则保留原分享。</p>`;
+      } else if (single) {
         // 只看库：已选中且 115 已完成 100% 的种子；已在正常分享里的、未完成的跳过
         const pv = await postJSON('/api/shares/single/preview', { btih: [...state.selection] });
         share.preview = pv;
@@ -615,7 +631,7 @@
             <li><b>跳过</b> ${esc(ex)}</li>
           </ul>
           <p class="info">按添加时间先后逐个创建，每个分享长期有效。用于批量分享被标记「含隐藏文件」时把种子拆出来：各自的分享再看标记，就知道是哪个种子有问题。
-            种子会改记到新的单独分享，原来的分享在 115 上不变（要取消请到 115 网页操作）；建成的会从选中里移除，失败的保留选中。</p>`;
+          种子会改记到新的单独分享；它们原来所在的「含隐藏文件」分享被拆空时，会在 115 上取消那个分享（链接失效，文件不动；有失败则保留）。建成的会从选中里移除，失败的保留选中。</p>`;
       } else {
         // 分享对象来自 115 离线任务（已完成 100% 且未分享的种子），不依赖任何目录
         const pv = await postJSON('/api/share/preview', { per_share: per });
@@ -643,7 +659,7 @@
   async function runShare() {
     const code = $('#share-code').value.trim(), per = shareBatchSize();
     if (code && !/^[A-Za-z0-9]{4}$/.test(code)) { toast('提取码需为 4 位字母或数字', 'warn'); return; }
-    const single = share.mode === 'single';
+    const single = share.mode === 'single', rebuild = share.mode === 'rebuild';
     S.shareCode = code; S.shareBatch = per; S.save();
     $('#share-ok').hidden = true; $('#share-cancel').textContent = '后台继续'; $('#share-options').hidden = true;
     $('#share-progress').hidden = false;
@@ -651,8 +667,10 @@
     const log = $('#share-log');
     share.okHashes = [];
     try {
-      const r = await api(single ? '/api/shares/single' : '/api/share', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(single ? { btih: [...state.selection], receive_code: code } : { receive_code: code, per_share: per }) });
+      const r = await api(rebuild ? '/api/shares/rebuild' : single ? '/api/shares/single' : '/api/share',
+        { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(rebuild ? { share_code: share.rebuildCode || '', receive_code: code }
+            : single ? { btih: [...state.selection], receive_code: code } : { receive_code: code, per_share: per }) });
       await readEvents(r, (ev) => handleShareEvent(ev, log));
     } catch (e) { log.textContent += `\n出错：${e.message}`; toast(e.message, 'error', 10000); }
     finally {
@@ -660,6 +678,7 @@
       share.okHashes.forEach((h) => state.selection.delete(h));
       state.busy = false; updateSelInfo(); $('#share-cancel').textContent = '关闭';
       loadMeta().then(() => Promise.all([loadStats(), loadList(), loadAccount(true)])).catch(() => {});
+      if (rebuild && $('#shares-dialog').open) loadShares();  // 重建后分享列表变了（种子改记到新的单独分享）
     }
   }
   function handleShareEvent(ev, log) {
@@ -680,10 +699,15 @@
     } else if (ev.type === 'done') {
       const s = ev.summary;
       log.textContent += `\n完成：创建 ${s.created} 个分享，覆盖 ${s.shared} 个种子，失败 ${s.failed} 个\n`;
+      // 逐个重建：种子都重建成功的原分享已在 115 上取消；有失败 / 取消失败的保留并说明原因
+      if ((ev.cancelled || []).length) log.textContent += `已取消原来的批量分享：${ev.cancelled.join('、')}\n`;
+      (ev.kept || []).forEach((k) => { log.textContent += `原分享保留 ${k}\n`; });
       (ev.errors || []).forEach((e) => { log.textContent += `  ✗ ${e}\n`; });
       if ((ev.shares || []).length) log.textContent += '\n分享链接（提交给 SaveAnna 时，到「分享链接」里点「复制提交内容」，会带上每个分享包含的种子清单）：\n' + ev.shares.map((x) => x.link).join('\n') + '\n';
       $('#share-progress-fill').style.width = '100%';
-      toast(`完成：创建 ${s.created} 个分享，覆盖 ${s.shared} 个种子，失败 ${s.failed} 个`, s.failed ? 'warn' : 'ok', 8000);
+      const cancelled = (ev.cancelled || []).length;
+      toast(`完成：创建 ${s.created} 个分享，覆盖 ${s.shared} 个种子，失败 ${s.failed} 个${cancelled ? `，取消原分享 ${cancelled} 个` : ''}${(ev.kept || []).length ? `，保留原分享 ${ev.kept.length} 个` : ''}`,
+        s.failed || (ev.kept || []).length ? 'warn' : 'ok', 8000);
     } else if (ev.type === 'error') {
       log.textContent += `\n中止：${ev.message}\n`;
       toast(ev.message, 'error', 10000);
@@ -743,14 +767,17 @@
             <span class="info">${s.torrent_count} 个种子 · ${fmtBytes(s.file_size)} · ${fmtTime(s.created_at)}</span>
             <span class="spacer"></span>
             ${s.claim_ok ? `<button class="btn tiny" data-copytext="${esc(s.share_code)}" title="复制这个分享的提交文本：链接、提取码、包含的种子清单">复制清单</button>` : ''}
+            ${s.have_vio === 1 && num(s.torrent_count) > 1 ? `<button class="btn tiny share" data-rebuild="${esc(s.share_code)}" title="把这个分享里的 ${s.torrent_count} 个种子各建一个单独的分享链接（之后点「刷新状态」看各自的标记）；全部成功后在 115 上取消这个分享">逐个重建</button>` : ''}
             <button class="btn tiny" data-toggle="${esc(s.share_code)}">查看种子</button>
           </div>
           <ul class="share-torrents" hidden></ul>
         </li>`).join('');
     }
-    // 链接和提交内容只取可认领的分享（正常且不含隐藏文件）
+    // 链接和提交内容只取可认领的分享（正常且不含隐藏文件）；一键重建只针对不止一个种子的「含隐藏文件」分享
+    //（只有 1 个种子的拆不拆都一样，被隐藏的就是它自己）
     const ok = items.filter((s) => s.claim_ok).length;
     $('#shares-copy').disabled = !ok; $('#shares-submit').disabled = !ok; $('#shares-download').disabled = !ok;
+    $('#shares-rebuild').disabled = state.busy || !items.some((s) => s.have_vio === 1 && num(s.torrent_count) > 1);
   }
   // 提交文本（给 SaveAnna「批量上传」）由后端生成：链接、提取码、包含的种子清单
   async function copyShareText(code) {
@@ -887,6 +914,7 @@
     $('#share-dialog').addEventListener('close', () => { if (!state.busy) { $('#share-ok').hidden = false; } });
     // 分享链接对话框
     $('#shares-refresh').onclick = () => { if (!state.busy) loadShares(true); };
+    $('#shares-rebuild').onclick = () => openShareDialog('rebuild');
     $('#shares-copy').onclick = () => {
       const ok = share.items.filter((s) => s.claim_ok);
       if (ok.length) copyText(ok.map((s) => s.link).join('\n'), `已复制 ${ok.length} 条分享链接`);
@@ -901,6 +929,8 @@
     $('#shares-list').onclick = (e) => {
       const c = e.target.closest('button[data-copytext]');
       if (c) { copyShareText(c.dataset.copytext); return; }
+      const rb = e.target.closest('button[data-rebuild]');  // 只重建这一个「含隐藏文件」的分享
+      if (rb) { openShareDialog('rebuild', rb.dataset.rebuild); return; }
       const b = e.target.closest('button[data-toggle]'); if (!b) return;
       toggleShareTorrents(b.dataset.toggle, b.closest('.share-item').querySelector('.share-torrents'));
     };

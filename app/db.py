@@ -274,6 +274,14 @@ def set_share_vio(conn: sqlite3.Connection, share_code: str, have_vio: int, chec
                      (int(have_vio), checked_at, share_code))
 
 
+def set_share_state(conn: sqlite3.Connection, share_code: str, state: int, text: str,
+                    checked_at: int | None = None) -> None:
+    """更新某个分享的状态（如在 115 上取消后记为「已取消」）。"""
+    with conn:
+        conn.execute("UPDATE shares SET share_state = ?, share_state_text = ?, checked_at = COALESCE(?, checked_at) "
+                     "WHERE share_code = ?", (int(state), text, checked_at, share_code))
+
+
 def upsert_share_items(conn: sqlite3.Connection, items: Iterable[dict], shared_at: int) -> int:
     """记录种子所属的分享。items: {btih, share_code, cid, name}"""
     rows = [(str(i["btih"]).lower(), str(i["share_code"]), str(i.get("cid") or ""),
