@@ -8,6 +8,26 @@
     set(key, val) { localStorage.setItem('sa115.' + key, String(val)); },
   };
 
+  function openRiskDialog() {
+    const dialog = $('#risk-dialog');
+    const acknowledgement = $('#risk-ack');
+    const confirm = $('#risk-confirm');
+    acknowledgement.checked = false;
+    confirm.disabled = true;
+    dialog.showModal();
+  }
+
+  function bindRiskDialog() {
+    $('#btn-risk').onclick = openRiskDialog;
+    $('#risk-ack').onchange = (event) => { $('#risk-confirm').disabled = !event.target.checked; };
+    $('#risk-dialog').addEventListener('cancel', (event) => event.preventDefault());
+    $('#risk-confirm').onclick = () => {
+      if (!$('#risk-ack').checked) return;
+      LS.set('risk_acknowledged', '1');
+      $('#risk-dialog').close();
+    };
+  }
+
   const state = {
     meta: null,
     stats: null,
@@ -950,6 +970,11 @@
 
   // ---------- 启动 ----------
   async function init() {
+    bindRiskDialog();
+    if (LS.get('risk_acknowledged', '0') !== '1') {
+      openRiskDialog();
+      await new Promise((resolve) => $('#risk-dialog').addEventListener('close', resolve, { once: true }));
+    }
     bindUI();
     try { await loadMeta(); } catch (e) { toast('加载失败：' + e.message + '（服务未启动？）', 'error', 15000); return; }
     await Promise.all([loadStats(), loadList(), loadAccount()]);

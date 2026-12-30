@@ -13,6 +13,7 @@
     <span class="sub">死种 / 濒危种子 · 115 离线下载面板</span>
   </div>
   <div class="top-right">
+    <button id="btn-risk" class="risk-icon" type="button" aria-label="查看风险提示与免责声明" title="风险提示与免责声明">⚠</button>
     <div class="account" id="account" title="115 账号与网盘空间（每次同步 115 后刷新，5 分钟内走缓存）">
       <img id="acc-face" alt="" hidden referrerpolicy="no-referrer">
       <div class="acc-text">
@@ -128,6 +129,18 @@
   <button id="pg-next" class="btn">下一页 ›</button>
   <button id="pg-last" class="btn" title="最后一页">尾页 »</button>
 </nav>
+
+<dialog id="risk-dialog" aria-labelledby="risk-title">
+  <h2 id="risk-title">风险提示与免责声明</h2>
+  <div class="risk-copy">
+    <p>使用本项目可能触发 115 官方风控，导致离线下载功能受限，甚至账号被封禁。请充分了解并谨慎使用。</p>
+    <p>本项目按现状提供。因使用本项目造成的账号限制、封禁或其他损失，由使用者自行承担，作者不承担相关责任。</p>
+  </div>
+  <label class="risk-ack"><input id="risk-ack" type="checkbox"> 我已知晓并自愿承担责任</label>
+  <div class="actions">
+    <button id="risk-confirm" class="btn primary" type="button" disabled>确认并进入</button>
+  </div>
+</dialog>
 
 <dialog id="submit-dialog">
   <h2>提交到 115 离线下载</h2>
