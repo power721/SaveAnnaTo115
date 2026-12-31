@@ -605,7 +605,7 @@
   // ---------- 115 分享 ----------
   // 把 115 离线任务里已 100% 下载完成、尚未分享的种子按批创建分享链接；每个种子的分享状态记在库里
   // 对话框有两种模式：batch = 把离线任务里可分享的种子按批分享；single = 为选中的每个种子各建一个分享
-  const share = { total: 0, done: 0, items: [], mode: 'batch', okHashes: [], rebuildCode: '' };
+  const share = { total: 0, done: 0, items: [], mode: 'batch', okHashes: [], rebuildCode: '', selected: new Set() };
   const shareBatchSize = () => clampNum($('#share-batch').value, ...state.meta.limits.share_batch_range, state.meta.limits.share_batch);
   const excludedText = (ex) => {
     const X = share.mode === 'batch' ? (state.meta.excluded_labels || {}) : (state.meta.single_labels || {});
@@ -777,10 +777,11 @@
   // 可认领 / 可提交 = 分享状态正常且不含对匿名访客隐藏的文件（have_vio_file，点「刷新状态」时从 115 读取）
   function sharesSummary(list, d) {
     const it = list.items || [];
-    const claimOk = it.filter((s) => s.claim_ok).length, vio = it.filter((s) => s.have_vio === 1).length;
+    const claimOk = it.filter((s) => s.claim_ok && !s.claimed).length;
+    const claimed = it.filter((s) => s.claimed).length, vio = it.filter((s) => s.have_vio === 1).length;
     const pending = it.filter((s) => s.active && s.have_vio === -1).length;
     const checked = Math.max(0, ...it.map((s) => num(s.checked_at)));
-    const parts = [`可认领 ${claimOk} 个（分享正常且不含隐藏文件）`];
+    const parts = [`待认领 ${claimOk} 个`, `已标记认领 ${claimed} 个`];
     if (vio) parts.push(`含隐藏文件 ${vio} 个（别人下不全，不能认领，也不在提交内容里）`);
     if (pending) parts.push(`${pending} 个还没读取隐藏文件标记，点「刷新状态」`);
     const head = d
@@ -796,11 +797,13 @@
       const st = (s) => s.share_group === 'invalid' ? 'sh-invalid' : (s.share_state === 0 ? 'st-waiting' : 'st-finished');
       const extra = (s) => s.have_vio === 1
         ? '<span class="badge sh-invalid" title="含被 115 对匿名访客隐藏的文件：别人下不全，不能认领，也不在提交内容里">含隐藏文件</span>'
-        : (s.claim_ok ? '<span class="ok" title="分享正常且不含隐藏文件">✓ 可认领</span>'
-          : (s.active && s.have_vio === -1 ? '<span class="dim" title="还没从 115 读取隐藏文件标记，点「刷新状态」">未检查</span>' : ''));
+        : (s.claimed ? '<span class="ok" title="已在本工具标记为认领完成">✓ 已认领</span>'
+          : (s.claim_ok ? '<span class="ok" title="分享正常且不含隐藏文件">可认领</span>'
+            : (s.active && s.have_vio === -1 ? '<span class="dim" title="还没从 115 读取隐藏文件标记，点「刷新状态」">未检查</span>' : '')));
       ul.innerHTML = items.map((s) => `
         <li class="share-item${s.active ? '' : ' invalid'}" data-code="${esc(s.share_code)}">
           <div class="share-head">
+            ${s.claim_ok && !s.claimed ? `<label class="share-select"><input type="checkbox" data-mark-select="${esc(s.share_code)}" aria-label="选择分享 ${esc(s.share_code)}" ${share.selected.has(s.share_code) ? 'checked' : ''}></label>` : ''}
             <button class="sharelink" data-link="${esc(s.link)}" title="点击复制分享链接 · 提取码 ${esc(s.receive_code || '无')}">${esc(s.share_code)}</button>
             <span class="h">提取码 ${esc(s.receive_code || '无')}</span>
             <span class="badge ${st(s)}">${esc(s.share_state_text || (state.meta.share_labels || {})[s.share_group] || '')}</span>
@@ -819,6 +822,31 @@
     const ok = items.filter((s) => s.claim_ok).length;
     $('#shares-copy').disabled = !ok; $('#shares-submit').disabled = !ok; $('#shares-download').disabled = !ok;
     $('#shares-rebuild').disabled = state.busy || !items.some((s) => s.have_vio === 1 && num(s.torrent_count) > 1);
+    const pending = items.filter((s) => s.claim_ok && !s.claimed);
+    share.selected = new Set([...share.selected].filter((code) => pending.some((s) => s.share_code === code)));
+    $('#shares-select-claimable').disabled = state.busy || !pending.length;
+    $('#shares-mark-selected').disabled = state.busy || !share.selected.size;
+    $('#shares-mark-all').disabled = state.busy || !pending.length;
+  }
+  async function markSharesClaimed(allClaimable = false) {
+    const codes = [...share.selected];
+    if (!allClaimable && !codes.length) return;
+    if (allClaimable && !confirm('将所有尚未标记的可认领分享标记为已认领？')) return;
+    state.busy = true;
+    renderShares();
+    try {
+      const result = await postJSON('/api/shares/mark-claimed', allClaimable
+        ? { all_claimable: true }
+        : { share_codes: codes });
+      share.selected.clear();
+      await loadShares();
+      toast(`已标记 ${result.marked} 个分享为已认领`, 'ok');
+    } catch (e) {
+      toast('标记失败：' + e.message, 'error');
+    } finally {
+      state.busy = false;
+      renderShares();
+    }
   }
   // 提交文本（给 SaveAnna「批量上传」）由后端生成：链接、提取码、包含的种子清单
   async function copyShareText(code) {
@@ -955,6 +983,19 @@
     $('#share-dialog').addEventListener('close', () => { if (!state.busy) { $('#share-ok').hidden = false; } });
     // 分享链接对话框
     $('#shares-refresh').onclick = () => { if (!state.busy) loadShares(true); };
+    $('#shares-select-claimable').onclick = () => {
+      share.selected = new Set(share.items.filter((s) => s.claim_ok && !s.claimed).map((s) => s.share_code));
+      renderShares();
+    };
+    $('#shares-mark-selected').onclick = () => markSharesClaimed(false);
+    $('#shares-mark-all').onclick = () => markSharesClaimed(true);
+    $('#shares-list').onchange = (e) => {
+      const checkbox = e.target.closest('input[data-mark-select]');
+      if (!checkbox) return;
+      if (checkbox.checked) share.selected.add(checkbox.dataset.markSelect);
+      else share.selected.delete(checkbox.dataset.markSelect);
+      renderShares();
+    };
     $('#shares-rebuild').onclick = () => openShareDialog('rebuild');
     $('#shares-copy').onclick = () => {
       const ok = share.items.filter((s) => s.claim_ok);

@@ -45,3 +45,8 @@ class ShareRebuildPreviewRequest(BaseModel):
 class ShareRebuildRequest(BaseModel):
     share_code: str = ""  # 留空 = 全部含隐藏文件的分享
     receive_code: str = ""
+
+
+class ShareMarkClaimedRequest(BaseModel):
+    share_codes: list[str] = Field(default_factory=list)
+    all_claimable: bool = False

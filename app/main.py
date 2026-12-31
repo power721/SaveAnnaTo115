@@ -21,6 +21,7 @@ from . import client115, config, db, queries, saveanna, services
 from .schemas import (
     ExportSelectedRequest,
     PreviewRequest,
+    ShareMarkClaimedRequest,
     SharePreviewRequest,
     ShareRebuildPreviewRequest,
     ShareRebuildRequest,
@@ -351,6 +352,23 @@ def rebuild_shares(req: ShareRebuildRequest) -> StreamingResponse:
 def get_shares() -> dict:
     with closing(db.connect()) as conn:
         return queries.list_shares(conn)
+
+
+@app.post("/api/shares/mark-claimed")
+def mark_shares_claimed(req: ShareMarkClaimedRequest) -> dict:
+    """把所选或全部正常、无隐藏文件的分享标记为已认领。"""
+    if not req.all_claimable and not req.share_codes:
+        raise HTTPException(400, "请选择要标记的分享")
+    codes = []
+    if not req.all_claimable:
+        for code in req.share_codes:
+            code = _share_key(code)
+            if not code:
+                raise HTTPException(400, "分享码无效")
+            codes.append(code)
+    with closing(db.connect()) as conn:
+        count = db.mark_shares_claimed(conn, None if req.all_claimable else codes)
+    return {"marked": count}
 
 
 @app.post("/api/shares/refresh")

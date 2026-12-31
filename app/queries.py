@@ -270,6 +270,7 @@ def list_shares(conn: sqlite3.Connection) -> dict:
         it = dict(r)
         it["share_state"] = int(it["share_state"] or 0)
         it["have_vio"] = int(it["have_vio"] if it["have_vio"] is not None else -1)
+        it["claimed"] = bool(it["claimed"])
         it["active"] = it["share_state"] in services.SHARE_ACTIVE_STATES
         it["share_group"] = share_group(it["share_state"], True)
         # 可以认领 / 可以提交给 SaveAnna：分享已处理完（正常）且不含对匿名访客隐藏的文件

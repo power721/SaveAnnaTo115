@@ -244,6 +244,28 @@ def test_share_single_endpoints(client):
     assert len(fake.sent) == 1
 
 
+def test_mark_claimable_shares_as_claimed(client):
+    with db.connect() as conn:
+        db.upsert_shares(conn, [
+            {"share_code": "clean1", "share_url": "https://115cdn.com/s/clean1", "share_state": 1},
+            {"share_code": "clean2", "share_url": "https://115cdn.com/s/clean2", "share_state": 1},
+            {"share_code": "hidden", "share_url": "https://115cdn.com/s/hidden", "share_state": 1},
+        ], created_at=1)
+        db.set_share_vio(conn, "clean1", 0)
+        db.set_share_vio(conn, "clean2", 0)
+        db.set_share_vio(conn, "hidden", 1)
+
+    r = client.post("/api/shares/mark-claimed", json={"share_codes": ["clean2", "hidden"]})
+    assert r.status_code == 200 and r.json() == {"marked": 1}
+    r = client.post("/api/shares/mark-claimed", json={"all_claimable": True})
+    assert r.status_code == 200 and r.json() == {"marked": 1}
+    items = {item["share_code"]: item for item in client.get("/api/shares").json()["items"]}
+    assert items["clean1"]["claimed"] is True
+    assert items["clean2"]["claimed"] is True
+    assert items["hidden"]["claimed"] is False
+    assert client.post("/api/shares/mark-claimed", json={}).status_code == 400
+
+
 def test_share_rebuild_endpoints(client):
     """一键重建含隐藏文件的分享：预演只看库；运行时为其中每个种子各建一个单独分享。只有 1 个种子的分享不算。"""
     ids, fake = client.ids, client.fake

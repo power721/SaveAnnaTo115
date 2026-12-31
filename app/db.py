@@ -79,7 +79,8 @@ CREATE TABLE IF NOT EXISTS shares (
     file_size        INTEGER NOT NULL DEFAULT 0,  -- 字节
     wp_path_id       TEXT NOT NULL DEFAULT '',     -- 分享所在目录
     created_at       INTEGER NOT NULL,
-    checked_at       INTEGER NOT NULL DEFAULT 0    -- 最近一次从 115 刷新状态的时间
+    checked_at       INTEGER NOT NULL DEFAULT 0,   -- 最近一次从 115 刷新状态的时间
+    claimed          INTEGER NOT NULL DEFAULT 0    -- 本工具本地标记：用户已完成认领
 );
 -- 每个种子当前所属的分享（重新分享时覆盖）。独立成表，避免被种子表的整表替换冲掉
 CREATE TABLE IF NOT EXISTS share_items (
@@ -96,6 +97,7 @@ CREATE INDEX IF NOT EXISTS idx_share_items_code ON share_items(share_code);
 MIGRATIONS = [
     ("tasks", "file_id", "TEXT NOT NULL DEFAULT ''"),
     ("shares", "have_vio", "INTEGER NOT NULL DEFAULT -1"),
+    ("shares", "claimed", "INTEGER NOT NULL DEFAULT 0"),
 ]
 
 
@@ -280,6 +282,23 @@ def set_share_state(conn: sqlite3.Connection, share_code: str, state: int, text:
     with conn:
         conn.execute("UPDATE shares SET share_state = ?, share_state_text = ?, checked_at = COALESCE(?, checked_at) "
                      "WHERE share_code = ?", (int(state), text, checked_at, share_code))
+
+
+def mark_shares_claimed(conn: sqlite3.Connection, share_codes: Iterable[str] | None = None) -> int:
+    """标记正常且不含隐藏文件的分享为已认领，返回本次新标记的数量。None 表示全部符合条件的分享。"""
+    with conn:
+        if share_codes is None:
+            result = conn.execute(
+                "UPDATE shares SET claimed = 1 WHERE claimed = 0 AND share_state = 1 AND have_vio = 0")
+        else:
+            codes = list(dict.fromkeys(str(code) for code in share_codes))
+            if not codes:
+                return 0
+            placeholders = ",".join("?" for _ in codes)
+            result = conn.execute(
+                f"UPDATE shares SET claimed = 1 WHERE claimed = 0 AND share_state = 1 AND have_vio = 0 "
+                f"AND share_code IN ({placeholders})", codes)
+    return result.rowcount
 
 
 def upsert_share_items(conn: sqlite3.Connection, items: Iterable[dict], shared_at: int) -> int:
