@@ -17,15 +17,15 @@
     <div class="account" id="account" title="115 账号与网盘空间（每次同步 115 后刷新，5 分钟内走缓存）">
       <img id="acc-face" alt="" hidden referrerpolicy="no-referrer">
       <div class="acc-text">
-        <div class="acc-name" id="acc-name">–</div>
+        <a class="acc-name" id="acc-name" href="https://115.com/storage/allfiles?cid=0&amp;mode=wangpan" target="_blank" rel="noopener noreferrer" title="打开 115 网盘">–</a>
         <div class="acc-space"><span id="acc-space">空间 –</span><span class="space-bar"><i id="acc-space-bar"></i></span></div>
       </div>
     </div>
-    <div class="quota" title="115 离线下载配额，每次同步 115 任务后刷新">
+    <a class="quota" href="https://115.com/storage/clouddownload" target="_blank" rel="noopener noreferrer" title="打开 115 离线下载页面" aria-label="打开 115 离线下载页面">
       <span class="quota-label">115 离线配额</span>
       <b id="quota-left">–</b>
       <span class="quota-total">/ <span id="quota-total">–</span></span>
-    </div>
+    </a>
   </div>
 </header>
 
@@ -196,7 +196,10 @@
 </dialog>
 
 <dialog id="shares-dialog" class="wide">
-  <h2>分享链接</h2>
+  <div class="dialog-heading">
+    <h2>分享链接</h2>
+    <a class="dialog-link" href="https://115.com/storage/linkshare" target="_blank" rel="noopener noreferrer">打开 115 分享管理</a>
+  </div>
   <p class="info">
     状态只在点「刷新状态」时从 115 更新（大分享 115 要处理很久，不自动轮询）。刷新时会读取每个分享的「含隐藏文件」标记：115 会把判为违规的文件对匿名访客隐藏（你自己登录看是完整的），
     这种分享里的种子别人下不全，<b>不能认领</b>，也不在提交内容里。
