@@ -80,6 +80,7 @@
           throw new Error(typeof detail === 'string' ? detail : JSON.stringify(detail));
         }
         const saved = await v.json();
+        state.saveannaUrl = saved.saveanna_url;
         S.pageSize = saved.page_size; S.shareBatch = saved.share_batch; S.shareCode = saved.share_code;
         S.wpPathId = saved.wp_path_id; S.wpPathName = '';
         S.save();
@@ -90,6 +91,7 @@
         }
         const pageSizeInput = $('#in-page-size');
         if (pageSizeInput) pageSizeInput.value = saved.page_size;
+        if (state.items.length) renderRows();
         $('#settings-dialog').close();
         toast('配置已保存', 'ok');
       } catch (e) { toast('保存配置失败：' + e.message, 'error', 8000); }
@@ -99,12 +101,14 @@
 
   async function loadSettings() {
     const v = await getJSON('/api/settings');
+    state.saveannaUrl = v.saveanna_url;
     S.pageSize = v.page_size; S.shareBatch = v.share_batch; S.shareCode = v.share_code;
     S.wpPathId = v.wp_path_id;
   }
 
   const state = {
     meta: null,
+    saveannaUrl: '',
     stats: null,
     items: [],
     total: 0,
@@ -166,7 +170,7 @@
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const torrentHashLink = (btih) => {
     const hash = String(btih ?? '');
-    return `<a class="h hash-link" href="https://101.saveanna.ru/map/torrent/${encodeURIComponent(hash)}" target="_blank" rel="noopener noreferrer" title="在 SaveAnna 查看种子 ${esc(hash)}">${esc(hash)}</a>`;
+    return `<a class="h hash-link" href="${esc(state.saveannaUrl)}/map/torrent/${encodeURIComponent(hash)}" target="_blank" rel="noopener noreferrer" title="在 SaveAnna 查看种子 ${esc(hash)}">${esc(hash)}</a>`;
   };
   const fmtGB = (gb) => gb >= 1024 ? (gb / 1024).toFixed(2) + ' TB' : gb >= 100 ? gb.toFixed(0) + ' GB' : gb >= 10 ? gb.toFixed(1) + ' GB' : num(gb).toFixed(2) + ' GB';
   const fmtBytes = (b) => b >= 1e12 ? (b / 1e12).toFixed(2) + ' TB' : b >= 1e9 ? (b / 1e9).toFixed(2) + ' GB' : b >= 1e6 ? (b / 1e6).toFixed(1) + ' MB' : b >= 1e3 ? (b / 1e3).toFixed(0) + ' KB' : (b || 0) + ' B';
