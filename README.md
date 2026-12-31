@@ -19,11 +19,22 @@
 #    需要包含 UID、CID、SEID 三项。浏览器开发者工具 → 115.com 的任意请求 → Cookie 请求头复制即可。
 $ echo 'UID=...; CID=...; SEID=...; ...' > 115_cookie.txt
 
-# 2. 安装依赖并启动
+# 2. 安装依赖
 $ uv sync
-$ uv run python -m app
+
+# 3. 启动
+# Linux
+$ ./run.sh
+# macOS（终端运行或在 Finder 双击）
+$ ./run.command
+# Windows PowerShell
+PS> .\run.ps1
+# Windows 命令提示符 / 双击
+> run.bat
 # → http://127.0.0.1:8000
 ```
+
+启动脚本会从项目目录运行应用。检测到 `uv` 时使用 `uv run`；没有 `uv` 时会尝试使用项目内 `.venv` 或系统 Python。首次使用建议先安装 [uv](https://docs.astral.sh/uv/getting-started/installation/) 并运行 `uv sync`。
 
 首次启动会自动拉一次种子数据；115 任务需要点页面上的「获取 115 任务」。cookie 过期后直接改 `115_cookie.txt`，不用重启。
 
