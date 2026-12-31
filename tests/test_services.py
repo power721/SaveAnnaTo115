@@ -618,7 +618,7 @@ def test_share_single_preview_only_reads_db_and_stream_resolves_pending(conn, no
     sel = [ids["ok"][0], ids["ok"][2], ids["sh"], ids["inv"], ids["inc"], ids["dl"], "0" * 40, ids["ok"][0].upper()]
     pv = services.preview_single(conn, sel)
     assert pv == {"selected": 7, "total": 3, "ready": 2, "pending": 1,
-                  "excluded": {"unknown": 1, "shared": 1, "unfinished": 2}, "quota": {"limit": 100, "used": 0, "left": 100}}
+                  "excluded": {"unknown": 1, "shared": 1, "unfinished": 2}, "quota": {"limit": 50, "used": 0, "left": 50}}
     assert not client.calls  # 预演只看库
     events = list(services.share_single_stream(conn, client, sel, "1a2b"))
     progress = [e["message"] for e in events if e["type"] == "progress"]
@@ -753,7 +753,7 @@ def test_share_quota_counts_only_shares_created_today(conn, monkeypatch):
     noon = midnight + 12 * 3600
     db.upsert_shares(conn, [{"share_code": c, "share_url": f"https://115cdn.com/s/{c}", "created_at": at}
                             for c, at in (("y", midnight - 1), ("m", midnight), ("n", noon))])
-    assert services.share_quota(conn, noon) == {"limit": 100, "used": 2, "left": 98}  # 昨天 23:59:59 建的不算
+    assert services.share_quota(conn, noon) == {"limit": 50, "used": 2, "left": 48}  # 昨天 23:59:59 建的不算
     monkeypatch.setattr(config, "SHARE_DAILY_LIMIT", 2)
     assert services.share_quota(conn, noon) == {"limit": 2, "used": 2, "left": 0}
 
