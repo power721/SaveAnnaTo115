@@ -28,6 +28,81 @@
     };
   }
 
+  async function openSettingsDialog() {
+    try {
+      const v = await getJSON('/api/settings');
+      $('#setting-saveanna-url').value = v.saveanna_url;
+      $('#setting-page-delay').value = v.page_delay;
+      $('#setting-batch-delay').value = v.batch_delay;
+      $('#setting-share-delay').value = v.share_delay;
+      $('#setting-share-quota').value = v.share_daily_limit;
+      $('#setting-save-dir').value = v.wp_path_id;
+      $('#setting-share-code').value = v.share_code;
+      $('#setting-page-size').value = v.page_size;
+      $('#setting-share-batch').value = v.share_batch;
+      $('#setting-cookie').value = '';
+      $('#setting-cookie-status').textContent = v.has_cookie ? '已配置 Cookie。留空会保留当前值，输入新 Cookie 会替换。' : '尚未配置 Cookie。';
+      $('#settings-dialog').showModal();
+    } catch (e) { toast('读取配置失败：' + e.message, 'error'); }
+  }
+
+  function bindSettingsDialog() {
+    $('#btn-settings').onclick = openSettingsDialog;
+    $('#setting-pick-dir').onclick = async () => {
+      state.pickingSettingsDir = true;
+      $('#settings-dialog').close();
+      $('#dir-dialog').showModal();
+      $('#dir-filter').value = '';
+      await loadDir($('#setting-save-dir').value || S.wpPathId || '0');
+    };
+    $('#settings-cancel').onclick = () => $('#settings-dialog').close();
+    $('#settings-form').onsubmit = async (event) => {
+      event.preventDefault();
+      const button = $('#settings-save');
+      button.disabled = true;
+      const payload = {
+        saveanna_url: $('#setting-saveanna-url').value.trim(),
+        page_delay: Number($('#setting-page-delay').value),
+        batch_delay: Number($('#setting-batch-delay').value),
+        share_delay: Number($('#setting-share-delay').value),
+        share_daily_limit: Number($('#setting-share-quota').value),
+        wp_path_id: $('#setting-save-dir').value.trim(),
+        share_code: $('#setting-share-code').value.trim(),
+        page_size: Number($('#setting-page-size').value),
+        share_batch: Number($('#setting-share-batch').value),
+        cookie: $('#setting-cookie').value,
+      };
+      try {
+        const v = await fetch('/api/settings', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+        if (!v.ok) {
+          let detail = v.statusText;
+          try { detail = (await v.json()).detail || detail; } catch {}
+          throw new Error(typeof detail === 'string' ? detail : JSON.stringify(detail));
+        }
+        const saved = await v.json();
+        S.pageSize = saved.page_size; S.shareBatch = saved.share_batch; S.shareCode = saved.share_code;
+        S.wpPathId = saved.wp_path_id; S.wpPathName = '';
+        S.save();
+        LS.set('settings_saved', '1');
+        if (state.meta) {
+          state.meta.save_dir = { configured: Boolean(saved.wp_path_id), wp_path_id: saved.wp_path_id };
+          renderSaveDir();
+        }
+        const pageSizeInput = $('#in-page-size');
+        if (pageSizeInput) pageSizeInput.value = saved.page_size;
+        $('#settings-dialog').close();
+        toast('配置已保存', 'ok');
+      } catch (e) { toast('保存配置失败：' + e.message, 'error', 8000); }
+      finally { button.disabled = false; }
+    };
+  }
+
+  async function loadSettings() {
+    const v = await getJSON('/api/settings');
+    S.pageSize = v.page_size; S.shareBatch = v.share_batch; S.shareCode = v.share_code;
+    S.wpPathId = v.wp_path_id;
+  }
+
   const state = {
     meta: null,
     stats: null,
@@ -40,6 +115,7 @@
     busy: false,
     steps: 0,
     dir: { cid: '0', items: [], count: 0, path: [], loading: false },
+    pickingSettingsDir: false,
   };
 
   // 设置（持久化到 localStorage）
@@ -432,12 +508,12 @@
       }).catch(() => {});
     }
   }
-  async function openDirDialog() {
+  async function openDirDialog(startCid = S.wpPathId || '0') {
     const d = state.dir;
     if (!d.cid) d.cid = '0';
     $('#dir-dialog').showModal();
     $('#dir-filter').value = '';
-    await loadDir(S.wpPathId || '0');
+    await loadDir(startCid);
   }
   function renderDirPath() {
     const p = state.dir.path;
@@ -466,6 +542,13 @@
   }
   function pickDir() {
     const d = state.dir; const last = d.path[d.path.length - 1];
+    if (state.pickingSettingsDir) {
+      $('#setting-save-dir').value = d.cid;
+      state.pickingSettingsDir = false;
+      $('#dir-dialog').close();
+      $('#settings-dialog').showModal();
+      return;
+    }
     S.wpPathId = d.cid; S.wpPathName = last ? last.name : d.cid;
     S.save(); renderSaveDir();
     $('#dir-dialog').close();
@@ -975,7 +1058,17 @@
     $('#dir-more').onclick = () => loadDir(state.dir.cid, true);
     $('#dir-up').onclick = () => { const p = state.dir.path; const up = p[p.length - 2]; loadDir(up ? up.cid : '0'); };
     $('#dir-filter').oninput = () => renderDirList();
-    $('#dir-cancel').onclick = () => $('#dir-dialog').close();
+    $('#dir-dialog').addEventListener('close', () => {
+      if (!state.pickingSettingsDir) return;
+      state.pickingSettingsDir = false;
+      $('#settings-dialog').showModal();
+    });
+    $('#dir-cancel').onclick = () => {
+      const returnToSettings = state.pickingSettingsDir;
+      state.pickingSettingsDir = false;
+      $('#dir-dialog').close();
+      if (returnToSettings) $('#settings-dialog').showModal();
+    };
     $('#dir-pick').onclick = pickDir;
     // 创建分享对话框
     $('#btn-share').onclick = () => openShareDialog('batch');
@@ -1029,12 +1122,17 @@
   // ---------- 启动 ----------
   async function init() {
     bindRiskDialog();
+    bindSettingsDialog();
     if (LS.get('risk_acknowledged', '0') !== '1') {
       openRiskDialog();
       await new Promise((resolve) => $('#risk-dialog').addEventListener('close', resolve, { once: true }));
     }
+    if (LS.get('settings_saved', '0') !== '1') {
+      await openSettingsDialog();
+      if ($('#settings-dialog').open) await new Promise((resolve) => $('#settings-dialog').addEventListener('close', resolve, { once: true }));
+    }
     bindUI();
-    try { await loadMeta(); } catch (e) { toast('加载失败：' + e.message + '（服务未启动？）', 'error', 15000); return; }
+    try { await loadSettings(); await loadMeta(); } catch (e) { toast('加载失败：' + e.message + '（服务未启动？）', 'error', 15000); return; }
     await Promise.all([loadStats(), loadList(), loadAccount()]);
     // 首次使用：库里还没有 115 任务时自动做一次全量拉取（之后手动点按钮走增量）
     if (state.meta.tasks_count === 0 && state.meta.cookie_file.exists) sync115();

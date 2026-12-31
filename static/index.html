@@ -14,6 +14,7 @@
   </div>
   <div class="top-right">
     <button id="btn-risk" class="risk-icon" type="button" aria-label="查看风险提示与免责声明" title="风险提示与免责声明">⚠</button>
+    <button id="btn-settings" class="settings-icon" type="button" aria-label="配置" title="配置">⚙</button>
     <div class="account" id="account" title="115 账号与网盘空间（每次同步 115 后刷新，5 分钟内走缓存）">
       <img id="acc-face" alt="" hidden referrerpolicy="no-referrer">
       <div class="acc-text">
@@ -140,6 +141,31 @@
   <div class="actions">
     <button id="risk-confirm" class="btn primary" type="button" disabled>确认并进入</button>
   </div>
+</dialog>
+
+<dialog id="settings-dialog" aria-labelledby="settings-title">
+  <h2 id="settings-title">配置</h2>
+  <form id="settings-form">
+    <div class="settings-grid">
+      <label class="settings-wide">SaveAnna 网站地址<input id="setting-saveanna-url" type="url" placeholder="https://101.saveanna.ru" required></label>
+      <label>115 翻页间隔（秒）<input id="setting-page-delay" type="number" min="0" max="60" step="0.1" required></label>
+      <label>115 提交批次间隔（秒）<input id="setting-batch-delay" type="number" min="0" max="60" step="0.1" required></label>
+      <label>115 分享间隔（秒）<input id="setting-share-delay" type="number" min="0" max="3600" step="0.1" required></label>
+      <label>115 分享每日配额<input id="setting-share-quota" type="number" min="1" max="100000" step="1" required></label>
+      <label>115 保存目录 ID
+        <span class="settings-inline"><input id="setting-save-dir" inputmode="numeric" placeholder="留空使用 115 默认目录"><button id="setting-pick-dir" class="btn small" type="button">选择</button></span>
+      </label>
+      <label>分享提取码默认值<input id="setting-share-code" maxlength="4" autocomplete="off" placeholder="留空使用 115 自动生成"></label>
+      <label>115 任务分页大小<input id="setting-page-size" type="number" min="1" max="1000" step="1" required></label>
+      <label>单个分享的种子数<input id="setting-share-batch" type="number" min="1" max="100" step="1" required></label>
+      <label class="settings-wide">115 Cookie <textarea id="setting-cookie" rows="3" autocomplete="off" placeholder="留空保留当前 Cookie"></textarea></label>
+      <span class="info settings-wide" id="setting-cookie-status"></span>
+    </div>
+    <div class="actions">
+      <button id="settings-cancel" class="btn" type="button">取消</button>
+      <button id="settings-save" class="btn primary" type="submit">保存配置</button>
+    </div>
+  </form>
 </dialog>
 
 <dialog id="submit-dialog">

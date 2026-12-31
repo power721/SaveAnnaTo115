@@ -50,6 +50,37 @@ def test_index_and_meta(client):
     assert m["limits"]["claim_batch"] == 2000
 
 
+def test_settings_are_saved_and_applied(client, monkeypatch):
+    for name in ("SAVEANNA_DATA_URL", "PAGE_DELAY", "BATCH_DELAY", "SHARE_DELAY", "SHARE_DAILY_LIMIT", "WP_PATH_ID", "SHARE_CODE", "DEFAULT_PAGE_SIZE", "SHARE_BATCH"):
+        monkeypatch.setattr(config, name, getattr(config, name))
+    current = client.get("/api/settings").json()
+    assert current["page_size"] == config.DEFAULT_PAGE_SIZE
+    response = client.put("/api/settings", json={
+        "saveanna_url": "https://example.invalid",
+        "page_delay": 0.2,
+        "batch_delay": 0.4,
+        "share_delay": 2.5,
+        "share_daily_limit": 25,
+        "wp_path_id": "359",
+        "share_code": "a1b2",
+        "page_size": 300,
+        "share_batch": 8,
+        "cookie": "",
+    })
+    assert response.status_code == 200
+    assert response.json()["has_cookie"] is current["has_cookie"]
+    assert client.get("/api/settings").json()["share_daily_limit"] == 25
+    assert config.SAVEANNA_DATA_URL == "https://example.invalid/save-progress/data.json"
+    assert config.PAGE_DELAY == 0.2 and config.BATCH_DELAY == 0.4
+    assert config.SHARE_DELAY == 2.5 and config.SHARE_DAILY_LIMIT == 25
+    assert config.WP_PATH_ID == "359" and config.DEFAULT_PAGE_SIZE == 300
+    assert client.put("/api/settings", json={
+        "saveanna_url": "file:///tmp/data.json", "page_delay": 0.5, "batch_delay": 1, "share_delay": 1,
+        "share_daily_limit": 1, "wp_path_id": "", "share_code": "",
+        "page_size": 500, "share_batch": 10,
+    }).status_code == 400
+
+
 def test_torrents_filters_and_pagination(client):
     r = client.get("/api/torrents", params={"status": "failed"}).json()
     assert r["total"] == 1 and r["items"][0]["task"]["display_status"] == "failed"

@@ -9,6 +9,7 @@ import time
 from collections.abc import Iterator
 from contextlib import asynccontextmanager, closing
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query
@@ -28,6 +29,7 @@ from .schemas import (
     ShareRequest,
     ShareSinglePreviewRequest,
     ShareSingleRequest,
+    SettingsRequest,
     SubmitRequest,
 )
 
@@ -45,6 +47,9 @@ def get_client() -> client115.Client115:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     db.init_db()
+    with closing(db.connect()) as conn:
+        settings = db.meta_get_json(conn, "user_settings", {})
+    _apply_settings(settings)
     # 首次启动且库为空时自动拉一次种子数据；失败不影响启动，用户可在页面上手动同步
     with closing(db.connect()) as conn:
         if db.torrents_count(conn) == 0:
@@ -80,6 +85,71 @@ class _NoHeuristicCache:
 app = FastAPI(title="SaveAnna × 115", version="0.1.0", lifespan=lifespan)
 app.add_middleware(_NoHeuristicCache)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+def _apply_settings(settings: dict) -> None:
+    base_url = settings.get("saveanna_url")
+    if base_url:
+        config.SAVEANNA_DATA_URL = f"{base_url.rstrip('/')}/save-progress/data.json"
+    elif settings.get("saveanna_data_url"):
+        legacy_url = settings["saveanna_data_url"]
+        parsed = urlsplit(legacy_url)
+        config.SAVEANNA_DATA_URL = f"{parsed.scheme}://{parsed.netloc}/save-progress/data.json"
+    config.PAGE_DELAY = float(settings.get("page_delay", config.PAGE_DELAY))
+    config.BATCH_DELAY = float(settings.get("batch_delay", config.BATCH_DELAY))
+    config.SHARE_DELAY = float(settings.get("share_delay", config.SHARE_DELAY))
+    config.SHARE_DAILY_LIMIT = int(settings.get("share_daily_limit", config.SHARE_DAILY_LIMIT))
+    config.WP_PATH_ID = settings.get("wp_path_id", config.WP_PATH_ID)
+    config.SHARE_CODE = settings.get("share_code", config.SHARE_CODE)
+    config.DEFAULT_PAGE_SIZE = int(settings.get("page_size", config.DEFAULT_PAGE_SIZE))
+    config.SHARE_BATCH = int(settings.get("share_batch", config.SHARE_BATCH))
+
+
+@app.get("/api/settings")
+def get_settings() -> dict:
+    with closing(db.connect()) as conn:
+        settings = db.meta_get_json(conn, "user_settings", {})
+    values = {
+        "saveanna_url": config.SAVEANNA_DATA_URL.removesuffix("/save-progress/data.json").rstrip("/"),
+        "page_delay": config.PAGE_DELAY,
+        "batch_delay": config.BATCH_DELAY,
+        "share_delay": config.SHARE_DELAY,
+        "share_daily_limit": config.SHARE_DAILY_LIMIT,
+        "wp_path_id": config.WP_PATH_ID,
+        "share_code": config.SHARE_CODE,
+        "page_size": config.DEFAULT_PAGE_SIZE,
+        "share_batch": config.SHARE_BATCH,
+        "has_cookie": config.COOKIE_FILE.is_file() and config.COOKIE_FILE.stat().st_size > 0,
+    }
+    values.update({key: settings[key] for key in values if key in settings})
+    return values
+
+
+@app.put("/api/settings")
+def put_settings(req: SettingsRequest) -> dict:
+    url = req.saveanna_url.strip().rstrip("/")
+    parsed_url = urlsplit(url)
+    if parsed_url.scheme not in {"http", "https"} or not parsed_url.netloc or parsed_url.path or parsed_url.query or parsed_url.fragment:
+        raise HTTPException(400, "SaveAnna 网站地址需填写 http:// 或 https:// 开头的主机地址")
+    code = _share_code(req.share_code)
+    settings = {
+        "saveanna_url": url,
+        "page_delay": req.page_delay,
+        "batch_delay": req.batch_delay,
+        "share_delay": req.share_delay,
+        "share_daily_limit": req.share_daily_limit,
+        "wp_path_id": req.wp_path_id.strip(),
+        "share_code": code,
+        "page_size": req.page_size,
+        "share_batch": req.share_batch,
+    }
+    if req.cookie is not None and req.cookie.strip():
+        config.COOKIE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        config.COOKIE_FILE.write_text(req.cookie.strip() + "\n", encoding="utf-8")
+    with closing(db.connect()) as conn:
+        db.meta_set(conn, {"user_settings": json.dumps(settings, ensure_ascii=False)})
+    _apply_settings(settings)
+    return get_settings()
 
 
 def _http_error(e: Exception) -> HTTPException:
