@@ -8,17 +8,17 @@
     set(key, val) { localStorage.setItem('sa115.' + key, String(val)); },
   };
 
-  function openRiskDialog() {
+  function openRiskDialog(prechecked = false) {
     const dialog = $('#risk-dialog');
     const acknowledgement = $('#risk-ack');
     const confirm = $('#risk-confirm');
-    acknowledgement.checked = false;
-    confirm.disabled = true;
+    acknowledgement.checked = prechecked;
+    confirm.disabled = !prechecked;
     dialog.showModal();
   }
 
   function bindRiskDialog() {
-    $('#btn-risk').onclick = openRiskDialog;
+    $('#btn-risk').onclick = () => openRiskDialog(true);
     $('#risk-ack').onchange = (event) => { $('#risk-confirm').disabled = !event.target.checked; };
     $('#risk-dialog').addEventListener('cancel', (event) => event.preventDefault());
     $('#risk-confirm').onclick = () => {
