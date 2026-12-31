@@ -88,6 +88,10 @@
   // ---------- 工具函数 ----------
   function num(v) { return Number(v) || 0; }
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const torrentHashLink = (btih) => {
+    const hash = String(btih ?? '');
+    return `<a class="h hash-link" href="https://101.saveanna.ru/map/torrent/${encodeURIComponent(hash)}" target="_blank" rel="noopener noreferrer" title="在 SaveAnna 查看种子 ${esc(hash)}">${esc(hash)}</a>`;
+  };
   const fmtGB = (gb) => gb >= 1024 ? (gb / 1024).toFixed(2) + ' TB' : gb >= 100 ? gb.toFixed(0) + ' GB' : gb >= 10 ? gb.toFixed(1) + ' GB' : num(gb).toFixed(2) + ' GB';
   const fmtBytes = (b) => b >= 1e12 ? (b / 1e12).toFixed(2) + ' TB' : b >= 1e9 ? (b / 1e9).toFixed(2) + ' GB' : b >= 1e6 ? (b / 1e6).toFixed(1) + ' MB' : b >= 1e3 ? (b / 1e3).toFixed(0) + ' KB' : (b || 0) + ' B';
   const fmtTime = (ts) => ts ? new Date(ts * 1000).toLocaleString('zh-CN', { hour12: false }) : '–';
@@ -259,7 +263,12 @@
     const pct = num(item.task.percentDone);
     if (g === 'downloading' || g === 'incomplete') extra = `<div class="bar"><i style="width:${Math.min(100, pct)}%"></i></div><span class="pct">${pct.toFixed(1)}%</span>`;
     if (g === 'incomplete') return `<span class="badge st-incomplete" title="115 标记完成但进度不足 100%，可重新提交">${esc(L.incomplete || '不完整')}</span>${extra}`;
-    return `<span class="badge st-${g}">${esc(item.task.status_text || L[g] || g)}</span>${extra}`;
+    const label = esc(item.task.status_text || L[g] || g);
+    if (g === 'finished') {
+      const cid = encodeURIComponent(item.task.file_id || '0');
+      return `<a class="status-link" href="https://115.com/storage/allfiles?cid=${cid}&amp;mode=wangpan" target="_blank" rel="noopener noreferrer" title="在 115 网盘打开下载目录"><span class="badge st-${g}">${label}</span></a>${extra}`;
+    }
+    return `<span class="badge st-${g}">${label}</span>${extra}`;
   }
   function saveBadge(item) {
     const parts = [];
@@ -328,7 +337,7 @@
         const one = canShareOne(it) ? ` <button class="btn tiny share" data-share-one="${it.btih}" title="只为这个种子创建一个分享链接（长期有效）">创建分享</button>` : '';
         return `<tr class="${sel ? 'sel' : ''}" data-btih="${it.btih}">
           <td class="ck"><input type="checkbox" ${sel ? 'checked' : ''}></td>
-          <td class="name" title="${esc(it.name)}"><div class="n">${esc(it.name)}</div><div class="h">${it.btih}</div></td>
+          <td class="name" title="${esc(it.name)}"><div class="n">${esc(it.name)}</div>${torrentHashLink(it.btih)}</td>
           <td><span class="badge dg-${esc(it.danger)}">${esc(it.danger_label)}</span></td>
           <td class="num">${it.seeders}</td>
           <td class="num">${fmtGB(it.size_gb)}</td>
@@ -824,7 +833,7 @@
       box.innerHTML = '<li class="empty">加载中…</li>';
       try {
         const d = await getJSON(`/api/shares/${encodeURIComponent(code)}/torrents`);
-        box.innerHTML = d.items.length ? d.items.map((it) => `<li><span class="h">${esc(it.btih.slice(0, 12))}</span><span class="tn" title="${esc(it.btih)}">${esc(it.name)}</span><span class="info">${it.size_gb != null ? fmtGB(num(it.size_gb)) : ''}</span></li>`).join('')
+        box.innerHTML = d.items.length ? d.items.map((it) => `<li>${torrentHashLink(it.btih)}<span class="tn" title="${esc(it.btih)}">${esc(it.name)}</span><span class="info">${it.size_gb != null ? fmtGB(num(it.size_gb)) : ''}</span></li>`).join('')
           : '<li class="empty">没有记录</li>';
       } catch (e) { box.innerHTML = `<li class="empty">加载失败：${esc(e.message)}</li>`; }
     }
