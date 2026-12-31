@@ -280,6 +280,7 @@
   function claimMark(item) {
     if (!item.share || item.share_group === 'invalid') return '';
     if (item.share.have_vio === 1) return ' <span class="badge sh-invalid" title="分享含被 115 对匿名访客隐藏的文件，别人下不全，不能认领">隐藏</span>';
+    if (item.share.claimed) return ' <span class="ok" title="已在本工具标记为认领完成">✓ 已认领</span>';
     if (item.share.claim_ok) return ' <span class="ok" title="分享正常且不含隐藏文件，可认领">✓ 可认领</span>';
     return '';
   }

@@ -72,7 +72,7 @@ SELECT t.*, k.info_hash AS k_info_hash, k.name AS k_name, k.status AS k_status,
        k.file_id AS k_file_id,
        s.share_code AS s_share_code, s.share_url AS s_share_url, s.receive_code AS s_receive_code,
        s.share_state AS s_share_state, s.share_state_text AS s_share_state_text, si.shared_at AS s_shared_at,
-       s.have_vio AS s_have_vio
+       s.have_vio AS s_have_vio, s.claimed AS s_claimed
 """ + JOIN_SQL
 
 
@@ -162,6 +162,7 @@ def row_to_item(row: sqlite3.Row) -> dict:
             "shared_at": row["s_shared_at"],
             "have_vio": have_vio,  # 1 = 含对匿名访客隐藏的文件（不能认领）；0 = 不含；-1 = 还没刷新过
             "claim_ok": state == 1 and have_vio == 0,
+            "claimed": bool(row["s_claimed"]),
         }
     return {
         "btih": row["btih"],

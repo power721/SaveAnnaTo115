@@ -159,7 +159,10 @@ def test_filter_and_item_by_share_status(conn):
     it = queries.list_torrents(conn, queries.TorrentQuery(share="shared"))["items"][0]
     assert it["share"] == {"share_code": "s1", "url": "https://115cdn.com/s/s1", "receive_code": "1a2b",
                            "link": "https://115cdn.com/s/s1?password=1a2b", "state": 1, "state_text": "正常", "shared_at": 5,
-                           "have_vio": 0, "claim_ok": True}
+                           "have_vio": 0, "claim_ok": True, "claimed": False}
+    db.mark_shares_claimed(conn, ["s1"])
+    it = queries.list_torrents(conn, queries.TorrentQuery(share="shared"))["items"][0]
+    assert it["share"]["claimed"] is True
     none = queries.list_torrents(conn, queries.TorrentQuery(share="unshared"))["items"][0]
     assert none["share"] is None
     assert queries.torrent_ids(conn, queries.TorrentQuery(share="invalid")) == [ids[3]]
