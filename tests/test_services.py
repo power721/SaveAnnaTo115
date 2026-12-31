@@ -145,7 +145,7 @@ def test_submit_stream_batches_and_order(conn, no_sleep):
     assert len(adds[1][1]) == 115 and len(adds[2][1]) == 5
     assert adds[1][1][0] == services.build_magnet(new[0], f"t_{new[0][:6]}.torrent")
     list_calls = [(c[1], c[3]) for c in client.calls if c[0] == "list_tasks"]
-    assert list_calls == [(1, 12), (1, 9), (1, 11)]  # 提交后按状态刷新，刚提交的都在下载中列表里找到
+    assert list_calls == [(1, 12), (1, 12), (1, 9), (1, 11)]  # 先读提交前配额，再按状态刷新任务
     done = events[-1]
     assert done["summary"] == {"added": 120, "retried": 3, "delete_failed": 0, "add_failed": 0}
     assert done["sync"]["tasks_kept"] == 5
@@ -153,6 +153,29 @@ def test_submit_stream_batches_and_order(conn, no_sleep):
     assert sorted(done["ok"]) == sorted(new + retry) and done["failed"] == []
     logs = conn.execute("SELECT kind, step, ok FROM action_logs").fetchall()
     assert len(logs) == 2 * 3 + 120 and all(r["ok"] == 1 for r in logs)
+
+
+def test_submit_reports_success_count_from_quota_change(conn, no_sleep):
+    ids = hashes(3)
+    db.replace_torrents(conn, [make_torrent(h) for h in ids], 1)
+    client = Fake115({(12, 1): page([], quota=17, page_count=1),
+                      (9, 1): page([], quota=17, page_count=1),
+                      (11, 1): page([make_task(h) for h in ids], quota=17, page_count=1)})
+    list_tasks = client.list_tasks
+    calls = 0
+
+    def list_tasks_with_quota(page_no, page_size, stat=None):
+        nonlocal calls
+        calls += 1
+        result = list_tasks(page_no, page_size, stat)
+        result["quota"] = 20 if calls == 1 else 17
+        return result
+
+    client.list_tasks = list_tasks_with_quota
+    events = list(services.submit_stream(conn, client, ids, "1"))
+    assert events[0]["quota_before"] == 20
+    assert events[-1]["quota_after"] == 17
+    assert events[-1]["quota_successful"] == 3
 
 
 def test_submit_stream_reports_failures_and_continues(conn, no_sleep):

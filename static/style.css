@@ -152,6 +152,7 @@ td.empty { text-align: center; color: var(--muted); padding: 40px; }
 .btn.share:hover:not(:disabled) { background: #dbeafe; }
 #f-share { width: 130px; }
 dialog.wide { width: min(880px, 94vw); }
+#shares-dialog { width: min(1180px, 96vw); }
 #share-code { width: 80px; padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px; font-family: ui-monospace, Menlo, monospace; }
 #share-options { margin-top: 10px; }
 .share-list { list-style: none; margin: 10px 0 0; padding: 0; max-height: 62vh; overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
@@ -161,6 +162,8 @@ dialog.wide { width: min(880px, 94vw); }
 .share-item.invalid .sharelink { border-color: #fca5a5; background: #fef2f2; color: var(--err); }
 .share-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .share-select { display: inline-flex; align-items: center; }
+.shares-info-row { margin-bottom: 8px; }
+.shares-actions { gap: 6px; }
 .share-torrents { list-style: none; margin: 6px 0 0; padding: 6px 10px; background: #fafbfc; border-radius: 6px; max-height: 260px; overflow: auto; }
 .share-torrents li { display: flex; align-items: baseline; gap: 8px; padding: 2px 0; white-space: normal; word-break: break-all; }
 .share-torrents li.empty { color: var(--muted); justify-content: center; padding: 10px; }

@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Iterator
 from urllib.parse import quote, urlencode
 
+import httpx
+
 from . import client115, config, db
 
 _lock = threading.Lock()
@@ -224,6 +226,15 @@ def submit_stream(conn: sqlite3.Connection, client: client115.Client115, btih_li
         yield from _submit(conn, client, btih_list, wp_path_id)
 
 
+def _offline_quota(client: client115.Client115) -> int | None:
+    """读取 115 当前离线配额。配额读取失败不阻止提交。"""
+    try:
+        value = client.list_tasks(1, config.DEFAULT_PAGE_SIZE, stat=12).get("quota")
+        return int(value) if value is not None else None
+    except (client115.ApiError115, client115.CookieError, httpx.HTTPError, TypeError, ValueError):
+        return None
+
+
 def _submit(conn: sqlite3.Connection, client: client115.Client115, btih_list: list[str],
             wp_path_id: str) -> Iterator[dict]:
     wp_path_id = (wp_path_id or "").strip()
@@ -235,9 +246,10 @@ def _submit(conn: sqlite3.Connection, client: client115.Client115, btih_list: li
     if total > config.SUBMIT_LIMIT:
         yield {"type": "error", "message": f"单次最多提交 {config.SUBMIT_LIMIT} 条，当前 {total} 条"}
         return
+    quota_before = _offline_quota(client) if total else None
     yield {"type": "start", "new": len(c["new"]), "retry": len(c["retry"]),
            "skipped": c["skipped"], "unknown": c["unknown"], "wp_path_id": wp_path_id,
-           "steps": steps}
+           "steps": steps, "quota_before": quota_before}
 
     run_id = uuid.uuid4().hex[:12]
     summary = {"added": 0, "retried": 0, "delete_failed": 0, "add_failed": 0}
@@ -328,8 +340,18 @@ def _submit(conn: sqlite3.Connection, client: client115.Client115, btih_list: li
         sync = _sync_115(conn, client, config.DEFAULT_PAGE_SIZE, 1, True, must_find=targets)
     except (client115.ApiError115, client115.CookieError) as e:
         sync_error = f"提交后刷新 115 状态失败：{e}"
+    quota_after = None
+    if sync is not None and sync.get("quota") is not None:
+        try:
+            quota_after = int(sync["quota"])
+        except (TypeError, ValueError):
+            pass
+    quota_successful = None
+    if quota_before is not None and quota_after is not None:
+        quota_successful = min(total, max(0, quota_before - quota_after))
     yield {"type": "done", "summary": summary, "errors": errors, "sync": sync,
-           "sync_error": sync_error, "run_id": run_id, **outcome()}
+           "sync_error": sync_error, "run_id": run_id, "quota_before": quota_before,
+           "quota_after": quota_after, "quota_successful": quota_successful, **outcome()}
 
 
 # ---- 链接分享 ---------------------------------------------------------------

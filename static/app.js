@@ -514,7 +514,8 @@
     const T = { submit: '新提交', retry: '失败重试', delete: '删除', add: '添加' };
     if (ev.type === 'start') {
       state.steps = ev.steps;
-      log.textContent += `开始：新提交 ${ev.new} 条，失败 / 不完整重试 ${ev.retry} 条，共 ${ev.steps} 步\n`;
+      const quota = ev.quota_before == null ? '' : `，提交前离线配额 ${ev.quota_before}`;
+      log.textContent += `开始：新提交 ${ev.new} 条，失败 / 不完整重试 ${ev.retry} 条，共 ${ev.steps} 步${quota}\n`;
     } else if (ev.type === 'step') {
       log.textContent += `[${ev.no}/${state.steps}] ${T[ev.kind]} · ${T[ev.step]} ${ev.count} 条 → ${ev.ok ? '成功' : '失败：' + ev.message}\n`;
       $('#progress-fill').style.width = Math.round(ev.no / Math.max(1, state.steps) * 100) + '%';
@@ -524,10 +525,15 @@
       (ev.ok || []).forEach((h) => state.selection.delete(h));
       const s = ev.summary;
       const kept = (ev.failed || []).length;
-      log.textContent += `\n完成：新增 ${s.added} 条，重试 ${s.retried} 条，删除失败 ${s.delete_failed} 条，添加失败 ${s.add_failed} 条${ev.sync_error ? '\n' + ev.sync_error : ''}\n`;
+      const apiAccepted = s.added + s.retried;
+      const quotaResult = ev.quota_successful == null
+        ? `配额核验不可用，115 接口接受 ${apiAccepted} 条`
+        : `按离线配额变化核算实际成功 ${ev.quota_successful} 条（${ev.quota_before} → ${ev.quota_after}）`;
+      log.textContent += `\n完成：${quotaResult}；\n接口新增 ${s.added} 条、重试 ${s.retried} 条，删除失败 ${s.delete_failed} 条，添加失败 ${s.add_failed} 条${ev.sync_error ? '\n' + ev.sync_error : ''}\n`;
       if (kept) log.textContent += `${kept} 条添加失败，仍保持选中，可处理后重新提交\n`;
       $('#progress-fill').style.width = '100%';
-      toast(`完成：新增 ${s.added}，重试 ${s.retried}，添加失败 ${s.add_failed}`, s.add_failed || s.delete_failed ? 'warn' : 'ok', 8000);
+      toast(`完成：${ev.quota_successful == null ? `接口接受 ${apiAccepted}` : `配额核算成功 ${ev.quota_successful}`} 条`,
+        s.add_failed || s.delete_failed ? 'warn' : 'ok', 8000);
     } else if (ev.type === 'error') {
       (ev.ok || []).forEach((h) => state.selection.delete(h));
       log.textContent += `\n错误：${ev.message}\n`;
@@ -780,9 +786,10 @@
     const it = list.items || [];
     const claimOk = it.filter((s) => s.claim_ok && !s.claimed).length;
     const claimed = it.filter((s) => s.claimed).length, vio = it.filter((s) => s.have_vio === 1).length;
+    const submissionSeeds = it.filter((s) => s.claim_ok).reduce((total, s) => total + num(s.torrent_count), 0);
     const pending = it.filter((s) => s.active && s.have_vio === -1).length;
     const checked = Math.max(0, ...it.map((s) => num(s.checked_at)));
-    const parts = [`待认领 ${claimOk} 个`, `已标记认领 ${claimed} 个`];
+    const parts = [`待认领 ${claimOk} 个`, `已标记认领 ${claimed} 个`, `提交内容共 ${submissionSeeds} 个种子`];
     if (vio) parts.push(`含隐藏文件 ${vio} 个（别人下不全，不能认领，也不在提交内容里）`);
     if (pending) parts.push(`${pending} 个还没读取隐藏文件标记，点「刷新状态」`);
     const head = d

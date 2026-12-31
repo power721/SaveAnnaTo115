@@ -326,7 +326,8 @@ def share_text(conn: sqlite3.Connection, share_code: str | None = None) -> str:
                  f"提取码：{code or '无'}", f"包含 {len(rows)} 个种子（info_hash  种子名）："]
         lines += [f"{r['btih']}  {r['name']}" for r in rows]
         blocks.append("\n".join(lines))
-    return ("\n\n".join(blocks) + "\n") if blocks else ""
+    total = sum(len(items.get(s["share_code"], [])) for s in shares)
+    return (f"总计：{total} 个种子\n\n" + "\n\n".join(blocks) + "\n") if blocks else ""
 
 
 def meta(conn: sqlite3.Connection) -> dict:

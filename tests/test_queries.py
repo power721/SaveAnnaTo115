@@ -203,7 +203,7 @@ def test_share_text_lists_torrents_per_clean_share(conn):
     ids = seed(conn)
     assert queries.share_text(conn) == ""
     add_shares(conn, ids)
-    block = ("分享 1\n链接：https://115cdn.com/s/s1?password=1a2b\n提取码：1a2b\n"
+    block = ("总计：1 个种子\n\n分享 1\n链接：https://115cdn.com/s/s1?password=1a2b\n提取码：1a2b\n"
              "包含 1 个种子（info_hash  种子名）：\n" f"{ids[0]}  a\n")
     assert queries.share_text(conn) == block          # s2 已取消，不输出
     assert queries.share_text(conn, "s1") == block

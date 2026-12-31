@@ -193,11 +193,12 @@ def test_share_preview_stream_and_shares(client):
     # 提交文本（SaveAnna 批量上传用）：链接 + 提取码 + 种子清单（种子名 = 任务名）
     r = client.get("/api/shares/text")
     assert r.status_code == 200 and r.headers["content-type"].startswith("text/plain")
-    assert r.text == ("分享 1\n链接：https://115cdn.com/s/code1?password=1a2b\n提取码：1a2b\n"
+    assert r.text == ("总计：1 个种子\n\n分享 1\n链接：https://115cdn.com/s/code1?password=1a2b\n提取码：1a2b\n"
                       "包含 1 个种子（info_hash  种子名）：\n" f"{ids[1]}  n_{ids[1][:6]}\n")
     assert client.get("/api/shares/code1/text").text == r.text
     r = client.get("/api/shares/text", params={"download": True})
     assert "attachment" in r.headers["content-disposition"] and "saveanna-shares-" in r.headers["content-disposition"]
+    assert r.text.startswith("总计：1 个种子\n\n")
 
     # 分享含对匿名访客隐藏的文件（列表条目带 have_vio_file=1）：不能认领，也不进提交文本
     fake.remote[0]["have_vio_file"] = 1
